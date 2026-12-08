@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TAS Maker</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    .topbar { max-width: 960px; }
+
+    /* "Load Road Rage ROM" button in the top bar */
+    .back.action {
+      color: var(--text);
+      border-color: var(--accent);
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    #message {
+      width: 100%;
+      max-width: 960px;
+      min-height: 1.4em;
+      margin: 0 0 14px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    #message.error { color: #ff8095; }
+
+    /* ---- the embedded "windows" ---- */
+    .workspace {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: stretch;
+      gap: 24px;
+      width: 100%;
+      max-width: 1400px;
+    }
+    .window {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border: 2px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: 8px 8px 0 rgba(0, 0, 0, 0.45);
+    }
+    .window[hidden] { display: none; }
+    .window .titlebar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 12px;
+      background: rgba(0, 0, 0, 0.35);
+      border-bottom: 2px solid var(--border);
+      font-family: var(--pixel-font);
+      font-size: 0.6rem;
+      white-space: nowrap;
+    }
+    .window .titlebar .sub {
+      font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      font-size: 0.75rem;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .window .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 8px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.85rem;
+    }
+    .window .toolbar button, .tas-menu button {
+      font-family: inherit;
+      font-size: 0.85rem;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+    }
+    .window .toolbar button:hover:not(:disabled) { border-color: var(--accent2); }
+    .window .toolbar button:disabled { opacity: 0.45; cursor: default; }
+    .window .toolbar button.active { background: var(--accent); border-color: var(--accent); }
+    .window .toolbar label.check {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 0 4px;
+      color: var(--text);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .window .toolbar input[type="text"], .controller-menu select {
+      font: inherit;
+      color: var(--text);
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+
+    /* emulator window */
+    #emuWindow { width: 516px; max-width: 100%; align-self: flex-start; overflow: visible; }
+    #emuWindow .titlebar { border-radius: 8px 8px 0 0; }
+    .screenwrap { position: relative; background: #000; line-height: 0; border-radius: 0 0 8px 8px; overflow: hidden; }
+    #screen {
+      width: 512px;
+      max-width: 100%;
+      height: auto;
+      aspect-ratio: 256 / 240;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      display: block;
+    }
+    #screenHint {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+      line-height: 1.6;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+    /* waiting for a click that aims the light gun */
+    .screenwrap.aiming { cursor: crosshair; box-shadow: inset 0 0 0 3px var(--accent2); }
+    .screenwrap.aiming::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      box-shadow: inset 0 0 0 3px var(--accent2);
+      pointer-events: none;
+    }
+    /* where the selected frame's light gun points */
+    #aimMarker {
+      display: none;
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      margin: -11px 0 0 -11px;
+      border: 2px solid #fff;
+      border-radius: 50%;
+      box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000;
+      pointer-events: none;
+    }
+    #aimMarker.fire { border-color: #ff4d6d; }
+    #aimMarker::before, #aimMarker::after {
+      content: "";
+      position: absolute;
+      background: currentColor;
+      color: inherit;
+    }
+    #aimMarker::before { left: 50%; top: -6px; bottom: -6px; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 0 1px #000; }
+    #aimMarker::after { top: 50%; left: -6px; right: -6px; height: 2px; margin-top: -1px; background: #fff; box-shadow: 0 0 0 1px #000; }
+
+    /* controller setup menu */
+    .menu-anchor { position: relative; display: inline-block; }
+    .controller-menu {
+      position: absolute;
+      z-index: 40;
+      left: 0;
+      top: calc(100% + 4px);
+      display: grid;
+      grid-template-columns: auto auto;
+      gap: 8px 10px;
+      align-items: center;
+      padding: 12px;
+      min-width: 230px;
+      background: #1c1740;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.45);
+      white-space: nowrap;
+    }
+    .controller-menu[hidden] { display: none; }
+    .controller-menu label.check { grid-column: 1 / -1; }
+    .controller-menu select:disabled { opacity: 0.45; }
+    .controller-menu option { background: #1c1740; }
+
+    /* TAS Maker window */
+    #tasWindow { width: 358px; max-width: 100%; position: relative; }
+    #tasWindow.disabled > *:not(.titlebar) { opacity: 0.35; pointer-events: none; filter: grayscale(1); }
+    #tasWindow .lock {
+      display: none;
+      position: absolute;
+      left: 0; right: 0; top: 45%;
+      text-align: center;
+      color: var(--text);
+      font-size: 0.95rem;
+      pointer-events: none;
+    }
+    #tasWindow.disabled .lock { display: block; opacity: 1 !important; filter: none !important; }
+
+    .tas-grid {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 420px;
+      overflow-x: auto;
+      background: #fff;
+      color: #000;
+      font: bold 12px Consolas, "Courier New", monospace;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #tasHead { display: flex; flex: none; background: #dcdcea; border-bottom: 1px solid #8f8fa8; box-sizing: border-box; }
+    #tasScroll { flex: 1 1 0; height: 0; min-height: 0; overflow-y: scroll; overflow-x: hidden; position: relative; outline: none; }
+    #tasRows { position: absolute; left: 0; top: 0; }
+    .tas-row { display: flex; height: 20px; }
+    .tas-cell {
+      width: 34px;
+      height: 20px;
+      line-height: 19px;
+      text-align: center;
+      border-right: 1px solid rgba(0, 0, 0, 0.18);
+      border-bottom: 1px solid rgba(0, 0, 0, 0.18);
+      box-sizing: border-box;
+      flex: none;
+      overflow: hidden;
+      white-space: nowrap;
+    }
+    .tas-cell.tas-frame { width: 64px; font-weight: normal; }
+    .tas-cell.tas-gun { width: 112px; font-size: 11px; }
+    .tas-cell.tas-p2first { border-left: 2px solid rgba(0, 0, 0, 0.55); }
+    #tasHead .tas-p2 { background: #c9c9e6; }
+    .tas-row .tas-cell { cursor: pointer; }
+    .tas-row .tas-frame { cursor: ns-resize; }
+    .tas-row .tas-gun { cursor: crosshair; }
+    .tas-row.ok  { background: #a8e6a8; }  /* emulated, controller was read */
+    .tas-row.lag { background: #f4a0a0; }  /* emulated, lag frame */
+    .tas-row.un  { background: #ffffff; }  /* not emulated yet */
+    .tas-row.sel { background: #8ab4f8; }  /* highlighted */
+    .tas-row.playhead .tas-frame { font-weight: bold; box-shadow: inset 4px 0 0 #e0294b; }
+    .tas-row .tas-gun.aimtarget { background: #ffe066; box-shadow: inset 0 0 0 2px #e0294b; }  /* waiting for a click on the screen */
+
+    #tasStatus {
+      padding: 6px 10px;
+      border-top: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* right-click menu / Add Inputs menu */
+    .tas-menu {
+      position: fixed;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      min-width: 170px;
+      padding: 4px;
+      background: #1c1740;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.45);
+    }
+    .tas-menu button { text-align: left; background: none; border-color: transparent; }
+    .tas-menu button:hover:not(:disabled) { background: var(--panel-hover); border-color: var(--accent2); }
+    .tas-menu button:disabled { opacity: 0.4; cursor: default; }
+    .tas-menu-sep { height: 1px; margin: 4px 2px; background: var(--border); }
+
+    /* memory viewer window */
+    #memWindow { width: 700px; max-width: 100%; margin-top: 24px; }
+    .mem-grid {
+      background: #fff;
+      color: #000;
+      font: 12px Consolas, "Courier New", monospace;
+      overflow-x: auto;
+    }
+    #memHead { display: flex; width: 696px; background: #dcdcea; border-bottom: 1px solid #8f8fa8; font-weight: bold; height: 20px; line-height: 20px; }
+    #memScroll { width: 696px; height: 324px; overflow-y: scroll; overflow-x: hidden; position: relative; }
+    #memRows { position: absolute; left: 0; top: 0; }
+    .mem-row { display: flex; height: 18px; line-height: 18px; }
+    .mem-row.mark { background: #dbe8ff; }
+    .mem-addr { width: 70px; text-align: center; flex: none; border-right: 1px solid rgba(0, 0, 0, 0.18); }
+    .mem-byte { width: 28px; text-align: center; flex: none; }
+    .mem-byte.mark { background: #8ab4f8; font-weight: bold; }
+    .mem-ascii { width: 150px; padding-left: 10px; flex: none; white-space: pre; border-left: 1px solid rgba(0, 0, 0, 0.18); box-sizing: border-box; }
+
+    .help {
+      width: 100%;
+      max-width: 960px;
+      margin-top: 28px;
+      padding: 16px 20px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--muted);
+      font-size: 0.9rem;
+      line-height: 1.6;
+    }
+    .help b { color: var(--text); }
+    .help ul { margin: 6px 0 0; padding-left: 20px; }
+    .swatch { display: inline-block; width: 11px; height: 11px; border: 1px solid #0006; vertical-align: -1px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <a class="back" href="tases.html">&larr; Back to TASes</a>
+    <h1>TAS Maker</h1>
+    <button class="back action" id="loadRoadRageButton" type="button">Load Road Rage ROM</button>
+  </div>
+
+  <p id="message">Load a ROM to start making a TAS.</p>
+
+  <div class="workspace">
+    <!-- Window 1: the emulator's screen -->
+    <div class="window" id="emuWindow">
+      <div class="titlebar">
+        <span>NES Emulator</span>
+        <span class="sub" id="romLabel">No ROM loaded</span>
+      </div>
+      <div class="toolbar">
+        <button type="button" id="openRomButton">Open ROM...</button>
+        <button type="button" id="loadTasButton" data-needs-rom disabled>Load TAS...</button>
+        <button type="button" id="saveTasButton" data-needs-rom disabled>Save TAS...</button>
+
+        <!-- Controller setup: what is plugged into each port -->
+        <span class="menu-anchor">
+          <button type="button" id="controllersButton">Controllers...</button>
+          <div class="controller-menu" id="controllerMenu" hidden>
+            <label for="port1Select">Port 1 (P1):</label>
+            <select id="port1Select">
+              <option value="controller">Controller</option>
+              <option value="zapper">Light gun</option>
+            </select>
+            <label for="port2Select">Port 2 (P2):</label>
+            <select id="port2Select">
+              <option value="controller">Controller</option>
+              <option value="zapper">Light gun</option>
+            </select>
+            <label class="check"><input type="checkbox" id="enableP2"> Enable P2</label>
+          </div>
+        </span>
+
+        <label class="check"><input type="checkbox" id="enableMemoryViewer"> Enable memory viewer</label>
+      </div>
+      <div class="screenwrap" id="screenWrap">
+        <canvas id="screen" width="256" height="240"></canvas>
+        <div id="aimMarker"></div>
+        <div id="screenHint">No ROM loaded.<br>Use "Open ROM..." or press "Load Road Rage ROM" at the top.</div>
+      </div>
+    </div>
+
+    <!-- Window 2: the TAS Maker (greyed out until a ROM is loaded) -->
+    <div class="window disabled" id="tasWindow">
+      <div class="titlebar"><span>TAS Maker</span></div>
+      <div class="toolbar">
+        <button type="button" id="playButton">Play</button>
+        <button type="button" id="insertFramesButton">Insert Frames...</button>
+        <button type="button" id="addInputsButton">Add Inputs</button>
+      </div>
+      <div class="tas-grid">
+        <div id="tasHead"></div>
+        <div id="tasScroll" tabindex="0">
+          <div id="tasSpacer"></div>
+          <div id="tasRows"></div>
+        </div>
+      </div>
+      <div id="tasStatus">No ROM loaded</div>
+      <div class="lock">Load a ROM to use the TAS Maker</div>
+    </div>
+  </div>
+
+  <!-- Window 3: the memory viewer (shown by "Enable memory viewer") -->
+  <div class="window" id="memWindow" hidden>
+    <div class="titlebar"><span>Memory Inspector ($0000-$FFFF)</span></div>
+    <div class="toolbar">
+      <label for="memGotoField">Go to $:</label>
+      <input type="text" id="memGotoField" size="6" maxlength="6" spellcheck="false" autocomplete="off">
+      <button type="button" id="memGotoButton">Go to address</button>
+    </div>
+    <div class="mem-grid">
+      <div id="memHead"></div>
+      <div id="memScroll">
+        <div id="memSpacer"></div>
+        <div id="memRows"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="help">
+    <b>How it works:</b> every row is one frame, and each column is a controller button
+    (A, B, <b>s</b>elect, <b>S</b>tart, Up, Down, Left, Right).
+    <ul>
+      <li><b>Click a button cell</b> to press that button on that frame. Hold and drag down a column to paint many frames.</li>
+      <li><b>Click a Frame number</b> to jump to that frame, or drag over the numbers to scrub back and forth.</li>
+      <li><b>Play</b> runs the game from the current frame with your inputs, adding blank frames when it reaches the end.</li>
+      <li><b>Right-click and drag</b> (or Shift + click) over the Frame numbers to highlight frames, then use the menu to
+          Copy, Paste, Insert or Delete. "Add Inputs" presses a button on every highlighted frame.</li>
+      <li><b>Controllers...</b> picks what is plugged into each port. Tick <b>Enable P2</b> to use port 2
+          (a second controller adds eight more columns).</li>
+      <li><b>Light gun:</b> click a cell in the "Light gun" column (drag for several frames), then click the game screen:
+          the gun points there and fires on those frames. A blank cell means it isn't shooting; right-click a cell and pick Clear to blank it.</li>
+      <li><span class="swatch" style="background:#a8e6a8"></span> the game read the controller on that frame &nbsp;
+          <span class="swatch" style="background:#f4a0a0"></span> lag frame (input ignored) &nbsp;
+          <span class="swatch" style="background:#fff"></span> not emulated yet.</li>
+    </ul>
+  </div>
+
+  <input type="file" id="romFile" accept=".nes" hidden>
+  <input type="file" id="tasFile" accept=".tas,text/plain" hidden>
+
+  <!-- The emulator: a JavaScript port of the Java NES emulator -->
+  <script src="emu/cpu.js"></script>
+  <script src="emu/ppu.js"></script>
+  <script src="emu/apu.js"></script>
+  <script src="emu/cartridge.js"></script>
+  <script src="emu/nes.js"></script>
+  <script src="emu/tasmaker.js"></script>
+</body>
+</html>

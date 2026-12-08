@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TAS</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    #error {
+      text-align: center;
+      color: #ff8095;
+      margin-top: 40px;
+      display: none;
+    }
+    #error a { color: var(--accent2); }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <a class="back" href="tases.html">&larr; Back to TASes</a>
+  </div>
+
+  <h1 id="title">Loading...</h1>
+
+  <div class="grid" id="actions" style="display:none;">
+    <a class="card" id="youtube" target="_blank" rel="noopener">
+      <span class="icon">&#9654;&#65039;</span>
+      Watch on YouTube
+    </a>
+    <a class="card" id="download" download>
+      <span class="icon">&#128190;</span>
+      Download
+    </a>
+  </div>
+
+  <div id="error">Unknown TAS. <a href="tases.html">Go back</a>.</div>
+
+  <!-- TAS entries live in tases.js -->
+  <script src="tases.js"></script>
+  <script>
+    const id = new URLSearchParams(window.location.search).get("id");
+    const tas = TASES.find((t) => t.id === id);
+
+    if (!tas) {
+      document.getElementById("title").textContent = "Not found";
+      document.getElementById("error").style.display = "block";
+    } else {
+      document.getElementById("title").textContent = tas.title;
+      document.title = tas.title;
+      document.getElementById("youtube").href = tas.youtube;
+      const download = document.getElementById("download");
+      if (tas.instructions) {
+        // entries with instructions go to the script page instead of downloading directly
+        download.href = "script.html?id=" + encodeURIComponent(tas.id);
+        download.removeAttribute("download");
+      } else {
+        download.href = tas.download;
+      }
+      document.getElementById("actions").style.display = "grid";
+    }
+  </script>
+</body>
+</html>

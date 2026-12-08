@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Download Script</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    #content {
+      width: 100%;
+      max-width: 700px;
+      display: none;
+      flex-direction: column;
+      gap: 28px;
+    }
+    #instructions {
+      min-height: 320px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px 20px;
+      font-size: 0.95rem;
+      line-height: 1.6;
+      white-space: pre-wrap;   /* keeps the line breaks written in tases.js */
+      overflow-wrap: anywhere;
+    }
+    #error {
+      text-align: center;
+      color: #ff8095;
+      margin-top: 40px;
+      display: none;
+    }
+    #error a { color: var(--accent2); }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <a class="back" id="back" href="tases.html">&larr; Back</a>
+  </div>
+
+  <h1 id="title">Loading...</h1>
+
+  <div id="content">
+    <a class="card" id="download" download>
+      <span class="icon">&#128190;</span>
+      Download Script
+    </a>
+    <div id="instructions"></div>
+  </div>
+
+  <div id="error">Unknown TAS. <a href="tases.html">Go back</a>.</div>
+
+  <!-- TAS entries (and their instructions) live in tases.js -->
+  <script src="tases.js"></script>
+  <script>
+    const id = new URLSearchParams(window.location.search).get("id");
+    const tas = TASES.find((t) => t.id === id);
+
+    if (!tas || !tas.instructions) {
+      document.getElementById("title").textContent = "Not found";
+      document.getElementById("error").style.display = "block";
+    } else {
+      document.getElementById("title").textContent = tas.title;
+      document.title = tas.title + " — Download Script";
+      document.getElementById("back").href = "tas.html?id=" + encodeURIComponent(tas.id);
+      document.getElementById("download").href = tas.download;
+      document.getElementById("instructions").textContent = tas.instructions;
+      document.getElementById("content").style.display = "flex";
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Road Rage — Update History</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    .list { max-width: 900px; }
+
+    .entry {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .entry-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .entry-header:hover { background: var(--panel-hover); }
+
+    .entry-header span.label {
+      font-size: 1rem;
+    }
+
+    .arrow {
+      width: 0;
+      height: 0;
+      border-left: 5px solid transparent;
+      border-right: 5px solid transparent;
+      border-top: 6px solid #ccc;
+      transition: transform 0.15s ease;
+    }
+    .entry.open .arrow {
+      transform: rotate(180deg);
+    }
+
+    .entry-body {
+      display: none;
+      padding: 0 18px 18px;
+    }
+    .entry.open .entry-body {
+      display: block;
+    }
+
+    .entry-body textarea {
+      width: 100%;
+      min-height: 120px;
+      resize: vertical;
+      background: rgba(0, 0, 0, 0.35);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      font-family: inherit;
+      font-size: 0.95rem;
+      line-height: 1.4;
+      cursor: default;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <a class="back" href="play.html?game=roadrage">&larr; Back to game</a>
+    <h1>Road Rage — Update History</h1>
+    <span></span>
+  </div>
+
+  <div class="list" id="list"></div>
+
+  <script>
+    //update entries
+    const UPDATES = [
+      { number: 1, text: "Initial release.\n• Added basic driving system." },
+      { number: 2, text: "• Added scrolling road.\n• Added the HUD.\n• Added challenges: Closing lanes, Construction.\n• Added traffic that can change lanes.\n• Added player controls and ability to pause." },
+      { number: 3, text: "• Added the speed meter.\n• Added acceleration and speed levels.\n• Added warnings on the HUD.\n• Added collision and car explosion." },
+      { number: 4, text: "• Added the title screen.\n• Added epilepsy warning.\n• Added high score.\n• Decreased traffic car spawn frequency." },
+      { number: 5, text: "• Added new challenge: Highway.\n• Added debug feature: No collision." },
+      { number: 6, text: "• Added Challenges: Icy road, Dirt road.\n• Added ability to change car color." },
+      { number: 7, text: "• Made lane changing traffic fairer.\n• Increased traffic lane change speed." },
+      { number: 8, text: "• Added settings menu." },
+      { number: 9, text: "• Added Challenge: Magic fog." },
+      { number: 10, text: "• Added debug feature: Speed control." },
+      { number: 11, text: "• Added Sound Engine.\n• Added sound track: Menu.\n• Added sound effects: Explosion, Notification.\n• Added credits." },
+      { number: 12, text: "• Added sound track: Racing.\n• Added settings options: Music, SFX.\n• Capped lengths of challenges: Dirt road, Icy road, Magic fog" }
+    ];
+
+    const list = document.getElementById("list");
+
+    UPDATES.forEach((update) => {
+      const entry = document.createElement("div");
+      entry.className = "entry";
+
+      const header = document.createElement("div");
+      header.className = "entry-header";
+      header.innerHTML = `
+        <span class="label">Update ${update.number}</span>
+        <span class="arrow"></span>
+      `;
+
+      const body = document.createElement("div");
+      body.className = "entry-body";
+      const textarea = document.createElement("textarea");
+      textarea.readOnly = true;
+      textarea.value = update.text || "";
+      body.appendChild(textarea);
+
+      header.addEventListener("click", () => {
+        entry.classList.toggle("open");
+      });
+
+      entry.appendChild(header);
+      entry.appendChild(body);
+      list.appendChild(entry);
+    });
+  </script>
+</body>
+</html>

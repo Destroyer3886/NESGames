@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Demos</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="topbar">
+    <a class="back" href="games.html">&larr; Back to menu</a>
+  </div>
+
+  <h1>Input a demo code</h1>
+
+  <form class="codeform" id="form">
+    <input class="codeinput" id="code" type="text" autocomplete="off"
+           autocapitalize="characters" spellcheck="false" aria-label="Demo code" autofocus>
+    <button class="card small" id="confirm" type="submit">Confirm</button>
+    <p class="formmsg" id="msg" role="alert"></p>
+  </form>
+
+  <script src="demo.js"></script>
+  <script>
+    const form = document.getElementById("form");
+    const input = document.getElementById("code");
+    const button = document.getElementById("confirm");
+    const msg = document.getElementById("msg");
+
+    if (!demoSupported()) {
+      msg.textContent = "Demos need a secure (https) connection.";
+      button.disabled = true;
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (button.disabled) return;
+
+      const code = input.value;
+      button.disabled = true;
+      msg.textContent = "Checking...";
+
+      let demo = null;
+      let failed = false;
+      try {
+        demo = await loadDemo(code);
+      } catch (err) {
+        failed = true;
+      }
+
+      if (demo) {
+        sessionStorage.setItem("demoCode", code);
+        window.location.href = "play.html?demo";
+        return;
+      }
+
+      msg.textContent = failed ? "Something went wrong. Try again." : "Invalid code.";
+      button.disabled = false;
+      input.select();
+    });
+  </script>
+</body>
+</html>

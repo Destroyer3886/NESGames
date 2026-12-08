@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Play</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    #game {
+      width: 900px;
+      height: 690px;
+      max-width: 100%;
+    }
+    .screen {
+      max-width: 100%;
+      border: 2px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: 8px 8px 0 rgba(0, 0, 0, 0.45);
+    }
+    #error {
+      max-width: 900px;
+      text-align: center;
+      color: #ff8095;
+      margin-top: 40px;
+      display: none;
+    }
+    #error a { color: var(--accent2); }
+  </style>
+  <link rel="stylesheet" href="https://cdn.emulatorjs.org/stable/data/emulator.css">
+</head>
+<body>
+  <div class="topbar">
+    <a class="back" href="games.html">&larr; Back to menu</a>
+    <h1 id="title">Loading...</h1>
+    <a class="back" id="updatesBtn" href="updates.html" style="display:none;">Update History</a>
+  </div>
+
+  <div class="screen" id="screen"><div id="game"></div></div>
+  <div id="error">Unknown game. <a href="games.html">Go back</a>.</div>
+
+  <script src="demo.js"></script>
+  <script>
+    //games are defined here
+    const GAMES = {
+      minesweeper: { rom: "roms/Minesweeper V3.nes", name: "Minesweeper V3" },
+      roadrage:    { rom: "roms/Road Rage.nes",     name: "Road Rage" }
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    const key = params.get("game");
+
+    function startGame(name, romUrl) {
+      document.getElementById("title").textContent = name;
+      document.title = name;
+
+      window.EJS_player = "#game";
+      window.EJS_core = "nes";
+      window.EJS_gameUrl = romUrl;
+      window.EJS_pathtodata = "https://cdn.emulatorjs.org/stable/data/";
+      window.EJS_gameName = name;
+
+      const script = document.createElement("script");
+      script.src = "https://cdn.emulatorjs.org/stable/data/loader.js";
+      document.body.appendChild(script);
+    }
+
+    // closed demos: only playable with the code typed in on demos.html
+    async function startDemo() {
+      const code = sessionStorage.getItem("demoCode");
+      let demo = null;
+      try {
+        if (code && demoSupported()) demo = await loadDemo(code);
+      } catch (e) {}
+
+      if (!demo) {
+        sessionStorage.removeItem("demoCode");
+        window.location.replace("demos.html");
+        return;
+      }
+      startGame(demo.name, URL.createObjectURL(new Blob([demo.rom])));
+    }
+
+    if (params.has("demo")) {
+      document.querySelector(".topbar .back").href = "demos.html";
+      startDemo();
+    } else if (!GAMES[key]) {
+      document.getElementById("screen").style.display = "none";
+      document.getElementById("error").style.display = "block";
+      document.getElementById("title").textContent = "Not found";
+    } else {
+      if (key === "roadrage") {
+        document.getElementById("updatesBtn").style.display = "inline-block";
+      }
+      startGame(GAMES[key].name, GAMES[key].rom);
+    }
+  </script>
+</body>
+</html>

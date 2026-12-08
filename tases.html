@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TASes</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="topbar">
+    <a class="back" href="index.html">&larr; Back to home</a>
+  </div>
+
+  <h1>TASes</h1>
+  <div class="list" id="list"></div>
+
+  <!-- Opens the in-browser TAS Maker -->
+  <p class="empty" style="margin: 36px 0 0;">Want to make your own TAS?</p>
+  <a class="card small" style="margin-top: 14px;" href="tasmaker.html">Try it!</a>
+
+  <!-- TAS entries live in tases.js -->
+  <script src="tases.js"></script>
+  <script>
+    const list = document.getElementById("list");
+
+    if (TASES.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "No TASes yet.";
+      list.appendChild(empty);
+    }
+
+    TASES.forEach((tas) => {
+      const link = document.createElement("a");
+      link.className = "entry";
+      link.href = "tas.html?id=" + encodeURIComponent(tas.id);
+      link.textContent = tas.title;
+      list.appendChild(link);
+    });
+  </script>
+</body>
+</html>
