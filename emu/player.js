@@ -105,6 +105,7 @@ function updateHint() {
 // Controls dialog
 // ---------------------------------------------------------------------------------------------
 let listening = null; // { player: "p1"|"p2", id } while waiting for a key press
+let escCancelledAt = -1000; // when Esc last cancelled a wait, so that same press doesn't also close the dialog
 
 function renderBindTable() {
   bindTable.textContent = "";
@@ -186,12 +187,15 @@ $("controlsDefaults").addEventListener("click", () => {
   updateHint();
   renderBindTable();
 });
-controlsDialog.addEventListener("keydown", (e) => {
-  if (listening === null) return;
+// Listens on the window, not the dialog: redrawing the table removes the button that was just
+// clicked, so keyboard focus falls back to the page and the key press never reaches the dialog.
+window.addEventListener("keydown", (e) => {
+  if (listening === null || !controlsDialog.open) return;
   e.preventDefault();
   e.stopPropagation();
   if (e.code === "Escape") {
     listening = null;
+    escCancelledAt = performance.now();
     renderBindTable();
     return;
   }
@@ -201,7 +205,9 @@ controlsDialog.addEventListener("keydown", (e) => {
   setBind(target.player, target.id, e.code);
 }, true);
 // Esc while waiting for a key cancels the wait, not the whole dialog.
-controlsDialog.addEventListener("cancel", (e) => { if (listening !== null) e.preventDefault(); });
+controlsDialog.addEventListener("cancel", (e) => {
+  if (listening !== null || performance.now() - escCancelledAt < 250) e.preventDefault();
+});
 controlsDialog.addEventListener("close", () => {
   listening = null;
   lastTick = performance.now();
