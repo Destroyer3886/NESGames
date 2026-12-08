@@ -13,22 +13,38 @@ const LENGTH_TABLE = [
   10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
   12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30
 ];
-const DUTY_TABLE = [
-  [0, 1, 0, 0, 0, 0, 0, 0],
-  [0, 1, 1, 0, 0, 0, 0, 0],
-  [0, 1, 1, 1, 1, 0, 0, 0],
-  [1, 0, 0, 1, 1, 1, 1, 1]
-];
-const TRIANGLE_SEQUENCE = [
+// Indexed by duty * 8 + sequence position.
+const DUTY_TABLE = new Uint8Array([
+  0, 1, 0, 0, 0, 0, 0, 0,
+  0, 1, 1, 0, 0, 0, 0, 0,
+  0, 1, 1, 1, 1, 0, 0, 0,
+  1, 0, 0, 1, 1, 1, 1, 1
+]);
+const TRIANGLE_SEQUENCE = new Uint8Array([
   15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-];
+]);
 const NOISE_PERIOD_TABLE = [
   4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068
 ];
 const DMC_RATE_TABLE = [
   428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54
 ];
+
+// The mixer's two non-linear formulas, precomputed for every possible channel level so mixing a
+// sample is two table reads. PULSE_MIX is indexed by pulse1 + pulse2 (0-30), TND_MIX by
+// triangle (0-15) << 11 | noise (0-15) << 7 | dmc (0-127).
+const PULSE_MIX = new Float64Array(31);
+for (let i = 1; i < 31; i++) PULSE_MIX[i] = 95.88 / ((8128.0 / i) + 100.0);
+const TND_MIX = new Float64Array(16 * 16 * 128);
+for (let t = 0; t < 16; t++) {
+  for (let n = 0; n < 16; n++) {
+    for (let d = 0; d < 128; d++) {
+      TND_MIX[(t << 11) | (n << 7) | d] = (t === 0 && n === 0 && d === 0) ? 0.0
+        : 159.79 / (1.0 / ((t / 8227.0) + (n / 12241.0) + (d / 22638.0)) + 100.0);
+    }
+  }
+}
 
 // Savestate helpers: a channel is saved as the flat array of its field values.
 function saveFields(fields, obj) {
@@ -157,7 +173,7 @@ class Pulse {
 
   output() {
     if (this.lengthCounter === 0 || this.isMuted()) return 0;
-    return DUTY_TABLE[this.duty][this.sequencePos] * this.envelope.output();
+    return DUTY_TABLE[(this.duty << 3) | this.sequencePos] * this.envelope.output();
   }
 
   snapshot() { return [saveFields(PULSE_FIELDS, this), saveFields(ENVELOPE_FIELDS, this.envelope)]; }
@@ -465,6 +481,10 @@ class APU {
     this.sampleCycleAccumulator = 0;
     this.outputAccum = 0;
     this.outputCount = 0;
+    // The mixed level of the five channels, reused every cycle until mixDirty says one of them
+    // may have changed. Derived from the channels, so not part of a savestate.
+    this.mixCached = 0.0;
+    this.mixDirty = true;
 
     this.pulse1 = new Pulse(true);
     this.pulse2 = new Pulse(false);
@@ -508,6 +528,7 @@ class APU {
 
   restore(s) {
     loadFields(APU_FIELDS, s.apu, this);
+    this.mixDirty = true;
     this.pulse1.restore(s.pulse1);
     this.pulse2.restore(s.pulse2);
     this.triangle.restore(s.triangle);
@@ -522,6 +543,7 @@ class APU {
     this.triangle = new Triangle();
     this.noise = new Noise();
     this.dmc = new Dmc(this);
+    this.mixDirty = true;
     this.fiveStepMode = false;
     this.irqInhibit = false;
     this.frameIrqFlag = false;
@@ -538,6 +560,7 @@ class APU {
   // Reset button: registers keep their values but $4015 acts as if written $00, the triangle sequencer
   // restarts at step 0, DMC output keeps only bit 0 and the frame counter restarts in its current mode.
   softReset() {
+    this.mixDirty = true;
     this.pulse1.enabled = false; this.pulse1.lengthCounter = 0;
     this.pulse2.enabled = false; this.pulse2.lengthCounter = 0;
     this.triangle.enabled = false; this.triangle.lengthCounter = 0;
@@ -556,6 +579,7 @@ class APU {
   }
 
   clockQuarterFrame() {
+    this.mixDirty = true;
     this.pulse1.clockEnvelope();
     this.pulse2.clockEnvelope();
     this.noise.clockEnvelope();
@@ -563,6 +587,7 @@ class APU {
   }
 
   clockHalfFrame() {
+    this.mixDirty = true;
     this.pulse1.clockLength();
     this.pulse2.clockLength();
     this.triangle.clockLength();
@@ -601,18 +626,28 @@ class APU {
         if (this.fiveStepMode) { this.clockQuarterFrame(); this.clockHalfFrame(); }
       }
     } else {
-      this.frameCycle++;
-      this.stepFrameSequencer();
+      // The sequencer only does anything on a handful of cycles (see stepFrameSequencer).
+      const fc = ++this.frameCycle;
+      if (fc >= 7457 && (fc === 7457 || fc === 14913 || fc === 22371 || fc >= 29828)) this.stepFrameSequencer();
     }
 
     // Triangle/DMC are clocked off the raw CPU clock; pulse/noise use the divide-by-2 APU cycle.
-    this.triangle.clockTimer();
-    this.dmc.clockTimer();
+    // A timer that runs out here steps its channel's output, which makes the cached mix stale
+    // (a channel whose length counter is 0 is silent whatever its sequencer does).
+    const triangle = this.triangle, dmc = this.dmc;
+    if (triangle.timerValue === 0 && triangle.lengthCounter > 0 && triangle.linearCounter > 0) this.mixDirty = true;
+    triangle.clockTimer();
+    const dmcLevel = dmc.outputLevel;
+    dmc.clockTimer();
+    if (dmc.outputLevel !== dmcLevel) this.mixDirty = true;
     this.apuCycleToggle = !this.apuCycleToggle;
     if (this.apuCycleToggle) {
-      this.pulse1.clockTimer();
-      this.pulse2.clockTimer();
-      this.noise.clockTimer();
+      const pulse1 = this.pulse1, pulse2 = this.pulse2, noise = this.noise;
+      if ((pulse1.timerValue === 0 && pulse1.lengthCounter !== 0) || (pulse2.timerValue === 0 && pulse2.lengthCounter !== 0)
+          || (noise.timerValue === 0 && noise.lengthCounter !== 0)) this.mixDirty = true;
+      pulse1.clockTimer();
+      pulse2.clockTimer();
+      noise.clockTimer();
     }
 
     // Box-filter downsample to the output rate; the remainder is tracked so the ratio doesn't drift.
@@ -736,6 +771,7 @@ class APU {
 
   cpuWrite(address, data) {
     const val = data & 0xFF;
+    this.mixDirty = true; // any register write can change what a channel outputs
     switch (address) {
       case 0x4000: this.pulse1.writeReg0(val); break;
       case 0x4001: this.pulse1.writeReg1(val); break;
@@ -793,17 +829,14 @@ class APU {
 
   // Mixer - standard non-linear NES mixing formulas.
   getOutputSample() {
-    const p1 = this.pulse1.output();
-    const p2 = this.pulse2.output();
-    const pulseOut = (p1 + p2 === 0) ? 0.0 : 95.88 / ((8128.0 / (p1 + p2)) + 100.0);
-
-    const t = this.triangle.output();
-    const n = this.noise.output();
-    const d = this.dmc.outputLevel;
-    const tndOut = (t === 0 && n === 0 && d === 0) ? 0.0
-      : 159.79 / (1.0 / ((t / 8227.0) + (n / 12241.0) + (d / 22638.0)) + 100.0);
-
-    return pulseOut + tndOut + (this.bus !== null ? this.bus.expansionAudio() : 0.0);
+    if (this.mixDirty) {
+      this.mixDirty = false;
+      const pulseOut = PULSE_MIX[this.pulse1.output() + this.pulse2.output()];
+      const tndOut = TND_MIX[(TRIANGLE_SEQUENCE[this.triangle.sequencePos] << 11)
+        | (this.noise.output() << 7) | this.dmc.outputLevel];
+      this.mixCached = pulseOut + tndOut;
+    }
+    return this.mixCached + (this.bus !== null ? this.bus.expansionAudio() : 0.0);
   }
 }
 

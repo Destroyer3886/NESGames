@@ -23,7 +23,8 @@ const READ = 0, WRITE = 1, RMW = 2, OTHER = 3;
 
 function makeOp(name, mode, type, official) {
   return { name, mode, type, isOfficial: official, highByteCorruption: false,
-           readOp: null, writeOp: null, plainWriteOp: null, rmwOp: null, customFirst: null };
+           readOp: null, writeOp: null, plainWriteOp: null, rmwOp: null, customFirst: null,
+           firstCycle: null, finalCycle: null };
 }
 function R(name, mode, op, official) { const o = makeOp(name, mode, READ, official); o.readOp = op; return o; }
 function W(name, mode, op, official) { const o = makeOp(name, mode, WRITE, official); o.writeOp = op; return o; }
@@ -138,10 +139,17 @@ class CPU {
     this.dmcHaltAborted = false;
     this.bus = null;
     this.apu = null;
-    // Remaining bus cycles of the in-flight instruction. Self-extending: each cycle enqueues its follow-up.
+    // Remaining bus cycles of the in-flight instruction. Self-extending: each cycle enqueues its
+    // follow-up, so there is almost always just one waiting: it lives in nextOp, and microOps
+    // only holds any that queue up behind it.
+    this.nextOp = null;
     this.microOps = [];
+    // Scratch values passed between the cycles of one instruction (see prepareOps).
+    this.tmp0 = 0;
+    this.tmp1 = 0;
     this.lookupTable = new Array(256);
     this.buildOpcodeTable();
+    this.prepareOps();
   }
 
   connectBus(bus) { this.bus = bus; }
@@ -154,7 +162,8 @@ class CPU {
   // Enqueues a micro-op cycle, recording its bus address for maybeStartDmcHalt().
   enqueue(addr, fn) {
     this.pendingCycleAddr = addr;
-    this.microOps.push(fn);
+    if (this.nextOp === null) this.nextOp = fn;
+    else this.microOps.push(fn);
   }
 
   // Real hardware polls the interrupt lines during an instruction's final cycle, not after it.
@@ -198,11 +207,11 @@ class CPU {
 
   restore(s) {
     for (let i = 0; i < FIELDS.length; i++) this[FIELDS[i]] = s[i];
-    this.microOps.length = 0;
+    this.nextOp = null; this.microOps.length = 0;
   }
 
   // True when no instruction is in flight, so snapshot() is safe.
-  isAtInstructionBoundary() { return this.microOps.length === 0; }
+  isAtInstructionBoundary() { return this.nextOp === null; }
 
   // 1-cycle DMA variant of maybeStartDmcHalt(): steal the next free cycle, or drop entirely if it's a write.
   maybeStart1CycleDma() {
@@ -343,7 +352,7 @@ class CPU {
     this.dmcHalting = true;
     this.dmaHaltJustEnded = true;
     // The address bus freezes at the CPU's next (not-yet-run) read target.
-    this.dmcDummyReadAddr = this.microOps.length === 0 ? this.pc : this.pendingCycleAddr;
+    this.dmcDummyReadAddr = this.nextOp === null ? this.pc : this.pendingCycleAddr;
     if (this.dmcDmaAbortPending) {
       // Aborted after this single cycle instead of the usual dummy/alignment/get sequence.
       this.dmcDmaAbortPending = false;
@@ -414,7 +423,7 @@ class CPU {
   // always starts from exactly the same machine state.
   powerOn() {
     Object.assign(this, DEFAULTS);
-    this.microOps.length = 0;
+    this.nextOp = null; this.microOps.length = 0;
     this.a = 0; this.x = 0; this.y = 0; this.sp = 0xFD;
     this.status = 0x00 | U | I;
     this.dataBus = 0;
@@ -436,7 +445,7 @@ class CPU {
     this.pc = (high << 8) | low;
 
     this.addrAbs = 0; this.fetched = 0;
-    this.microOps.length = 0;
+    this.nextOp = null; this.microOps.length = 0;
     this.nmiPending = false;
     this.irqPending = false;
     this.apuIrqLine = false;
@@ -481,7 +490,13 @@ class CPU {
 
   // Runs one clock cycle.
   step() {
-    this.stepInner();
+    // Nothing DMA-related going on (nearly every cycle): straight to the instruction's next cycle.
+    if (!this.oamDmaStartPending && !this.oamDmaActive && this.stallCycles === 0
+        && !this.dmcDmaPendingVisible && !this.dmc1CyclePendingVisible) {
+      this.runInstructionCycle();
+    } else {
+      this.stepInner();
+    }
     // Snapshot pending state as of cycle end, for maybeStartDmcHalt()/maybeStart1CycleDma() next cycle.
     this.dmcDmaPendingVisible = this.dmcDmaPending;
     this.dmc1CyclePendingVisible = this.dmc1CyclePending;
@@ -501,13 +516,18 @@ class CPU {
     this.maybeStart1CycleDma();
     if (this.stallCycles > 0) { this.runStallCycle(); return; }
 
+    this.runInstructionCycle();
+  }
+
+  // One cycle of ordinary execution: an opcode fetch, the start of an interrupt, or the
+  // in-flight instruction's next bus cycle.
+  runInstructionCycle() {
     this.lastCycleWasWrite = false;
     this.pendingOpIsWrite = false;
     this.cycleFollowsDmcHalt = this.dmaHaltJustEnded;
     this.dmaHaltJustEnded = false;
 
-    const q = this.microOps;
-    if (q.length === 0) {
+    if (this.nextOp === null) {
       if (this.latchedNmiPending) {
         this.latchedNmiPending = false;
         this.latchedIrqPending = false;
@@ -527,8 +547,11 @@ class CPU {
       }
     }
 
-    const op = q.shift();
-    if (op !== undefined) op();
+    const op = this.nextOp;
+    if (op !== null) {
+      this.nextOp = this.microOps.length > 0 ? this.microOps.shift() : null;
+      op();
+    }
     this.totalCycles++;
     this.dmcParityCycles++;
     if (this.bus !== null) this.bus.cpuCycle();
@@ -540,7 +563,7 @@ class CPU {
     if (this.dmc1CycleGetPending) {
       this.dmc1CycleGetPending = false;
       // No halt/alignment for this variant - the stolen cycle itself does the get.
-      const busAddr = this.microOps.length === 0 ? this.pc : this.pendingCycleAddr;
+      const busAddr = this.nextOp === null ? this.pc : this.pendingCycleAddr;
       const value = this.dmaRead(this.dmc1CycleAddress, busAddr);
       if (this.apu !== null) this.apu.dmcDmaCompleted(value);
     } else if (this.dmcHalting) {
@@ -574,141 +597,171 @@ class CPU {
   // ---------------------------------------------------------------------
 
   dispatch(opcode) {
-    const op = this.lookupTable[opcode];
+    this.enqueue(this.pc, this.lookupTable[opcode].firstCycle);
+  }
 
-    if (op.type === OTHER) {
-      this.enqueue(this.pc, op.customFirst);
-    } else if (op.mode === ACC) {
-      this.enqueue(this.pc, () => {
-        this.pollInterrupts();
-        this.read(this.pc); // dummy read, real hardware still reads the next byte
-        this.a = op.rmwOp(this.a) & 0xFF;
-      });
-    } else if (op.mode === IMM) {
-      this.enqueue(this.pc, () => {
-        this.pollInterrupts();
-        this.fetched = this.read(this.pc);
-        this.pc = (this.pc + 1) & 0xFFFF;
-        op.readOp(this.fetched);
-      });
-    } else {
-      this.beginRWM(op);
+  // Builds every opcode's bus-cycle closures once, up front, so running an instruction allocates
+  // nothing. A value one cycle hands to a later one travels in tmp0/tmp1 (only one instruction is
+  // ever in flight, and savestates are only taken between instructions).
+  prepareOps() {
+    for (let i = 0; i < 256; i++) {
+      const op = this.lookupTable[i];
+      if (op.type === OTHER) {
+        op.firstCycle = op.customFirst;
+      } else {
+        if (op.mode !== ACC && op.mode !== IMM) op.finalCycle = this.buildFinal(op);
+        op.firstCycle = this.buildFirst(op);
+      }
     }
   }
 
-  // Enqueues the address-calculation chain for READ/WRITE/RMW opcodes; the last closure calls enqueueFinal().
-  beginRWM(op) {
+  // First cycle after the opcode fetch; for READ/WRITE/RMW opcodes it starts the
+  // address-calculation chain, whose last cycle calls enqueueFinal().
+  buildFirst(op) {
     switch (op.mode) {
+      case ACC:
+        return () => {
+          this.pollInterrupts();
+          this.read(this.pc); // dummy read, real hardware still reads the next byte
+          this.a = op.rmwOp(this.a) & 0xFF;
+        };
+
+      case IMM:
+        return () => {
+          this.pollInterrupts();
+          this.fetched = this.read(this.pc);
+          this.pc = (this.pc + 1) & 0xFFFF;
+          op.readOp(this.fetched);
+        };
+
       case ZP0:
-        this.enqueue(this.pc, () => {
+        return () => {
           this.addrAbs = this.read(this.pc);
           this.pc = (this.pc + 1) & 0xFFFF;
           this.enqueueFinal(op);
-        });
-        break;
+        };
 
       case ZPX:
-      case ZPY:
-        this.enqueue(this.pc, () => {
+      case ZPY: {
+        const second = () => {
+          const zpBase = this.tmp0;
+          this.read(zpBase); // dummy read at the unindexed zero-page address
+          const index = (op.mode === ZPX) ? this.x : this.y;
+          this.addrAbs = (zpBase + index) & 0xFF;
+          this.enqueueFinal(op);
+        };
+        return () => {
           const zpBase = this.read(this.pc);
           this.pc = (this.pc + 1) & 0xFFFF;
-          this.enqueue(zpBase, () => {
-            this.read(zpBase); // dummy read at the unindexed zero-page address
-            const index = (op.mode === ZPX) ? this.x : this.y;
-            this.addrAbs = (zpBase + index) & 0xFF;
-            this.enqueueFinal(op);
-          });
-        });
-        break;
+          this.tmp0 = zpBase;
+          this.enqueue(zpBase, second);
+        };
+      }
 
-      case ABS:
-        this.enqueue(this.pc, () => {
-          const lo = this.read(this.pc);
+      case ABS: {
+        const second = () => {
+          const hi = this.read(this.pc);
           this.pc = (this.pc + 1) & 0xFFFF;
-          this.enqueue(this.pc, () => {
-            const hi = this.read(this.pc);
-            this.pc = (this.pc + 1) & 0xFFFF;
-            this.addrAbs = (hi << 8) | lo;
-            this.enqueueFinal(op);
-          });
-        });
-        break;
+          this.addrAbs = (hi << 8) | this.tmp0;
+          this.enqueueFinal(op);
+        };
+        return () => {
+          this.tmp0 = this.read(this.pc);
+          this.pc = (this.pc + 1) & 0xFFFF;
+          this.enqueue(this.pc, second);
+        };
+      }
 
       case ABX:
-      case ABY:
-        this.enqueue(this.pc, () => {
-          const lo = this.read(this.pc);
+      case ABY: {
+        const third = () => {
+          if (op.highByteCorruption && this.cycleFollowsDmcHalt) this.suppressHighByteCorruptionOnWrite = true;
+          this.read(this.tmp1);
+          this.enqueueFinal(op);
+        };
+        const second = () => {
+          const hi = this.read(this.pc);
           this.pc = (this.pc + 1) & 0xFFFF;
-          this.enqueue(this.pc, () => {
-            const hi = this.read(this.pc);
-            this.pc = (this.pc + 1) & 0xFFFF;
-            const index = (op.mode === ABX) ? this.x : this.y;
-            const base = (hi << 8) | lo;
-            this.addrAbs = (base + index) & 0xFFFF;
-            const crossed = (base & 0xFF00) !== (this.addrAbs & 0xFF00);
-            this.pageCrossed = crossed;
-            if (op.type === READ && !crossed) {
-              this.enqueueFinal(op);
-            } else {
-              // WRITE/RMW always spend this cycle; READ only spends it on a page cross
-              const uncorrectedAddr = (base & 0xFF00) | (this.addrAbs & 0xFF);
-              this.enqueue(uncorrectedAddr, () => {
-                if (op.highByteCorruption && this.cycleFollowsDmcHalt) this.suppressHighByteCorruptionOnWrite = true;
-                this.read(uncorrectedAddr);
-                this.enqueueFinal(op);
-              });
-            }
-          });
-        });
-        break;
+          const index = (op.mode === ABX) ? this.x : this.y;
+          const base = (hi << 8) | this.tmp0;
+          this.addrAbs = (base + index) & 0xFFFF;
+          const crossed = (base & 0xFF00) !== (this.addrAbs & 0xFF00);
+          this.pageCrossed = crossed;
+          if (op.type === READ && !crossed) {
+            this.enqueueFinal(op);
+          } else {
+            // WRITE/RMW always spend this cycle; READ only spends it on a page cross
+            const uncorrectedAddr = (base & 0xFF00) | (this.addrAbs & 0xFF);
+            this.tmp1 = uncorrectedAddr;
+            this.enqueue(uncorrectedAddr, third);
+          }
+        };
+        return () => {
+          this.tmp0 = this.read(this.pc);
+          this.pc = (this.pc + 1) & 0xFFFF;
+          this.enqueue(this.pc, second);
+        };
+      }
 
-      case IZX:
-        this.enqueue(this.pc, () => {
+      case IZX: {
+        const fourth = () => {
+          const hi = this.read((this.tmp0 + this.x + 1) & 0xFF);
+          this.addrAbs = (hi << 8) | this.tmp1;
+          this.enqueueFinal(op);
+        };
+        const third = () => {
+          const zpBase = this.tmp0;
+          this.tmp1 = this.read((zpBase + this.x) & 0xFF);
+          const izxHi = (zpBase + this.x + 1) & 0xFF;
+          this.enqueue(izxHi, fourth);
+        };
+        const second = () => {
+          const zpBase = this.tmp0;
+          this.read(zpBase); // dummy read before X is applied
+          const izxLo = (zpBase + this.x) & 0xFF;
+          this.enqueue(izxLo, third);
+        };
+        return () => {
           const zpBase = this.read(this.pc);
           this.pc = (this.pc + 1) & 0xFFFF;
-          this.enqueue(zpBase, () => {
-            this.read(zpBase); // dummy read before X is applied
-            const izxLo = (zpBase + this.x) & 0xFF;
-            this.enqueue(izxLo, () => {
-              const lo = this.read((zpBase + this.x) & 0xFF);
-              const izxHi = (zpBase + this.x + 1) & 0xFF;
-              this.enqueue(izxHi, () => {
-                const hi = this.read((zpBase + this.x + 1) & 0xFF);
-                this.addrAbs = (hi << 8) | lo;
-                this.enqueueFinal(op);
-              });
-            });
-          });
-        });
-        break;
+          this.tmp0 = zpBase;
+          this.enqueue(zpBase, second);
+        };
+      }
 
-      case IZY:
-        this.enqueue(this.pc, () => {
+      case IZY: {
+        const fourth = () => {
+          if (op.highByteCorruption && this.cycleFollowsDmcHalt) this.suppressHighByteCorruptionOnWrite = true;
+          this.read(this.tmp1);
+          this.enqueueFinal(op);
+        };
+        const third = () => {
+          const hi = this.read((this.tmp0 + 1) & 0xFF);
+          const base = (hi << 8) | this.tmp1;
+          this.addrAbs = (base + this.y) & 0xFFFF;
+          const crossed = (base & 0xFF00) !== (this.addrAbs & 0xFF00);
+          this.pageCrossed = crossed;
+          if (op.type === READ && !crossed) {
+            this.enqueueFinal(op);
+          } else {
+            const uncorrectedAddr = (base & 0xFF00) | (this.addrAbs & 0xFF);
+            this.tmp1 = uncorrectedAddr;
+            this.enqueue(uncorrectedAddr, fourth);
+          }
+        };
+        const second = () => {
+          const zpBase = this.tmp0;
+          this.tmp1 = this.read(zpBase);
+          const izyHi = (zpBase + 1) & 0xFF;
+          this.enqueue(izyHi, third);
+        };
+        return () => {
           const zpBase = this.read(this.pc);
           this.pc = (this.pc + 1) & 0xFFFF;
-          this.enqueue(zpBase, () => {
-            const lo = this.read(zpBase);
-            const izyHi = (zpBase + 1) & 0xFF;
-            this.enqueue(izyHi, () => {
-              const hi = this.read((zpBase + 1) & 0xFF);
-              const base = (hi << 8) | lo;
-              this.addrAbs = (base + this.y) & 0xFFFF;
-              const crossed = (base & 0xFF00) !== (this.addrAbs & 0xFF00);
-              this.pageCrossed = crossed;
-              if (op.type === READ && !crossed) {
-                this.enqueueFinal(op);
-              } else {
-                const uncorrectedAddr = (base & 0xFF00) | (this.addrAbs & 0xFF);
-                this.enqueue(uncorrectedAddr, () => {
-                  if (op.highByteCorruption && this.cycleFollowsDmcHalt) this.suppressHighByteCorruptionOnWrite = true;
-                  this.read(uncorrectedAddr);
-                  this.enqueueFinal(op);
-                });
-              }
-            });
-          });
-        });
-        break;
+          this.tmp0 = zpBase;
+          this.enqueue(zpBase, second);
+        };
+      }
 
       default:
         throw new Error("Unhandled addressing mode for READ/WRITE/RMW: " + op.mode);
@@ -716,18 +769,17 @@ class CPU {
   }
 
   // Final cycle(s) once addrAbs is resolved: 1 for READ/WRITE, 3 for RMW (read, dummy write-back, write).
-  enqueueFinal(op) {
+  buildFinal(op) {
     switch (op.type) {
       case READ:
-        this.enqueue(this.addrAbs, () => {
+        return () => {
           this.pollInterrupts();
           this.fetched = this.read(this.addrAbs);
           op.readOp(this.fetched);
-        });
-        break;
+        };
 
       case WRITE:
-        this.enqueue(this.addrAbs, () => {
+        return () => {
           this.pollInterrupts();
           const suppress = this.suppressHighByteCorruptionOnWrite && op.highByteCorruption;
           this.suppressHighByteCorruptionOnWrite = false;
@@ -745,29 +797,35 @@ class CPU {
               : this.addrAbs;
           }
           this.write(addr, value);
-        });
-        this.pendingOpIsWrite = true;
-        break;
+        };
 
-      case RMW:
-        this.enqueue(this.addrAbs, () => {
-          this.fetched = this.read(this.addrAbs);
-          this.enqueue(this.addrAbs, () => {
-            this.write(this.addrAbs, this.fetched); // dummy write-back of the unmodified value
-            this.enqueue(this.addrAbs, () => {
-              this.pollInterrupts();
-              const result = op.rmwOp(this.fetched) & 0xFF;
-              this.write(this.addrAbs, result);
-            });
-            this.pendingOpIsWrite = true;
-          });
+      case RMW: {
+        const third = () => {
+          this.pollInterrupts();
+          const result = op.rmwOp(this.fetched) & 0xFF;
+          this.write(this.addrAbs, result);
+        };
+        const second = () => {
+          this.write(this.addrAbs, this.fetched); // dummy write-back of the unmodified value
+          this.enqueue(this.addrAbs, third);
           this.pendingOpIsWrite = true;
-        });
-        break;
+        };
+        return () => {
+          this.fetched = this.read(this.addrAbs);
+          this.enqueue(this.addrAbs, second);
+          this.pendingOpIsWrite = true;
+        };
+      }
 
       default:
-        throw new Error("enqueueFinal called with OTHER opcode");
+        throw new Error("buildFinal called with OTHER opcode");
     }
+  }
+
+  // Queues the cycle(s) that follow the address calculation.
+  enqueueFinal(op) {
+    this.enqueue(this.addrAbs, op.finalCycle);
+    if (op.type === WRITE) this.pendingOpIsWrite = true;
   }
 
   // ---------------------------------------------------------------------

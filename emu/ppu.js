@@ -52,6 +52,24 @@ const MAX_ROW_SPRITES = 8;
 const OAM_READ_LOOKAHEAD_DOTS = 1;
 const CONFIRM_M = [1, 2, 0];
 
+// What the background fetch pipeline does on each dot of a rendering scanline, looked up by dot
+// instead of worked out with range checks every time. Fetches occupy dots 1-256/321-336, the
+// shifters run one dot behind (2-257/322-337), reloads land at 9,17,...,257 and 329/337, and
+// 337-340 are the two dummy nametable fetches.
+const DOT_SHIFT = 1, DOT_LOAD = 2, DOT_FETCH = 4, DOT_DUMMY_ALE = 8, DOT_DUMMY_READ = 16;
+const DOT_FLAGS = new Uint8Array(342);
+for (let c = 0; c < 342; c++) {
+  let f = 0;
+  if ((c >= 2 && c <= 257) || (c >= 322 && c <= 337)) f |= DOT_SHIFT;
+  if (((c - 1) & 7) === 0 && ((c >= 9 && c <= 257) || c === 329 || c === 337)) f |= DOT_LOAD;
+  if ((c >= 1 && c <= 256) || (c >= 321 && c <= 336)) f |= DOT_FETCH;
+  else if (c === 337 || c === 339) f |= DOT_DUMMY_ALE;
+  else if (c === 338 || c === 340) f |= DOT_DUMMY_READ;
+  DOT_FLAGS[c] = f;
+}
+// "Never": the open-bus decay deadline once the bus has already decayed.
+const NO_DEADLINE = Number.MAX_SAFE_INTEGER;
+
 // Every scalar field of the PPU (savestates copy these plus the arrays below).
 const DEFAULTS = {
   ppuctrl: 0, ppumask: 0, ppustatus: 0, oamaddr: 0, oamdata: 0, ppuscroll: 0, ppuaddr: 0, ppudata: 0,
@@ -61,7 +79,8 @@ const DEFAULTS = {
   readBuffer: 0,
   octalLatch: 0, ppuDataReadThisDot: false, ppuDataReadServiced: false,
   ppuDataReadDelay: 0, ppuDataReadAddr: 0, ppuDataIncPending: false,
-  ppuDataBus: 0, ppuDataBusDecay: PPU_BUS_DECAY_TICKS,
+  // ppuDataBusDecayAt: the dotClock value at which the open bus has decayed to 0.
+  ppuDataBus: 0, ppuDataBusDecayAt: PPU_BUS_DECAY_TICKS,
   cycle: 0, scanline: 0,
   warmupDotsRemaining: 0,
   nmiLine: false, nmiVblLevel: false, suppressVblSet: false, vblankStarted: false,
@@ -116,7 +135,7 @@ class PPU {
     this.ppuDataReadAddr = 0;
     this.ppuDataIncPending = false;
     this.ppuDataBus = 0;
-    this.ppuDataBusDecay = 4500000;
+    this.ppuDataBusDecayAt = 4500000;
     this.cycle = 0;
     this.scanline = 0;
     this.warmupDotsRemaining = 0;
@@ -189,12 +208,72 @@ class PPU {
     // clockSpriteUnits, read by renderPixel in the same step, so it isn't part of a savestate).
     this.sprAnyOut = 0;
 
+    // Speed-up for the sprite units. A unit whose shifters are empty can't draw anything, so it is
+    // "lazy": instead of being clocked every dot it is only owed ticks (sprLazyOwed), which
+    // sprFlushLazy() pays off in one go before anything looks at or changes a unit. Only the units
+    // listed in sprActive are clocked dot by dot. All of this is derived from the unit arrays, so
+    // none of it is part of a savestate.
+    // True while any of the rarely-pending per-dot countdowns is running (see runDotEvents), so the
+    // common dot pays for one check instead of one per countdown. Derived, not part of a savestate.
+    this.dotEvents = true;
+
+    this.sprLazyMask = 0xFF;
+    this.sprLazyOwed = 0;
+    this.sprActive = new Uint8Array(MAX_ROW_SPRITES);
+    this.sprActiveCount = 0;
+
     this.framebuffer = new Uint32Array(VIEW_WIDTH * VIEW_HEIGHT);
     this.framebuffer.fill(0xFF000000);
   }
 
   connectBus(bus) { this.bus = bus; }
   connectCPU(cpu) { this.cpu = cpu; }
+
+  // Pays the lazy sprite units the dots they are owed. Each owed dot is what clockSpriteUnits()
+  // does to a unit with empty shifters: count down, then halt; it outputs nothing either way.
+  sprFlushLazy() {
+    const owed = this.sprLazyOwed;
+    if (owed === 0) return;
+    this.sprLazyOwed = 0;
+    const mask = this.sprLazyMask, halted = this.sprHalted, counter = this.sprCounter;
+    for (let i = 0; i < MAX_ROW_SPRITES; i++) {
+      if ((mask & (1 << i)) === 0 || halted[i] !== 0) continue;
+      if (counter[i] >= owed) counter[i] -= owed;
+      else { counter[i] = 0; halted[i] = 1; }
+    }
+  }
+
+  // Rebuilds the list of units that need clocking every dot from sprLazyMask.
+  sprRebuildActive() {
+    const mask = this.sprLazyMask, active = this.sprActive;
+    let count = 0;
+    for (let i = 0; i < MAX_ROW_SPRITES; i++) {
+      if ((mask & (1 << i)) === 0) active[count++] = i;
+    }
+    this.sprActiveCount = count;
+  }
+
+  // Sorts every unit into lazy / active after the unit arrays were replaced wholesale.
+  sprReclassify() {
+    let mask = 0;
+    for (let i = 0; i < MAX_ROW_SPRITES; i++) {
+      if (this.sprShiftLo[i] === 0 && this.sprShiftHi[i] === 0) { mask |= 1 << i; this.sprPixelOut[i] = 0; }
+    }
+    this.sprLazyMask = mask;
+    this.sprLazyOwed = 0;
+    this.sprRebuildActive();
+  }
+
+  // Re-sorts one unit after fetchSpriteSlot() loaded it.
+  sprClassifyUnit(n) {
+    const lazy = this.sprShiftLo[n] === 0 && this.sprShiftHi[n] === 0;
+    if (lazy) this.sprPixelOut[n] = 0;
+    const mask = lazy ? (this.sprLazyMask | (1 << n)) : (this.sprLazyMask & ~(1 << n));
+    if (mask !== this.sprLazyMask) {
+      this.sprLazyMask = mask;
+      this.sprRebuildActive();
+    }
+  }
 
   // VBlank/sprite0hit/overflow all clear together on dot 1 of pre-render (scanline 261).
   dotsUntilPreRenderFlagClear() {
@@ -267,6 +346,7 @@ class PPU {
     this.oddFrame = false;
     this.nmiLine = false;
     this.warmupDotsRemaining = PPU_WARMUP_DOTS;
+    this.dotEvents = true;
     this.updateNmiLine();
   }
 
@@ -286,14 +366,16 @@ class PPU {
     this.secondaryOam.fill(0);
     this.sprShiftLo.fill(0); this.sprShiftHi.fill(0); this.sprAttrLatch.fill(0);
     this.sprCounter.fill(0); this.sprHalted.fill(0); this.sprIsZero.fill(0); this.sprPixelOut.fill(0);
+    this.sprReclassify();
     this.ppuDataBus = 0;
-    this.ppuDataBusDecay = PPU_BUS_DECAY_TICKS;
+    this.ppuDataBusDecayAt = PPU_BUS_DECAY_TICKS;
     this.vblankStarted = false;
   }
 
   // ---- savestates (TAS greenzone) ----
   // The screen itself is not part of a savestate; the TAS Maker redraws it by re-running a frame.
   snapshot() {
+    this.sprFlushLazy();
     const n = FIELDS.length;
     const vals = new Array(n + SPRITE_ARRAYS.length * MAX_ROW_SPRITES);
     for (let i = 0; i < n; i++) vals[i] = this[FIELDS[i]];
@@ -315,6 +397,8 @@ class PPU {
       const a = this[SPRITE_ARRAYS[j]];
       for (let i = 0; i < MAX_ROW_SPRITES; i++) a[i] = vals[k++];
     }
+    this.sprReclassify();
+    this.dotEvents = true;
     for (let j = 0; j < MEMORY_LAYOUT.length; j++) {
       const m = MEMORY_LAYOUT[j];
       this[m[0]].set(s.mem.subarray(m[1], m[1] + m[2]));
@@ -455,7 +539,6 @@ class PPU {
 
   // ALE/Read cadence for the sprite-fetch window (dots 257-320).
   spriteFetchAleStep(cycle) {
-    if (cycle < 257 || cycle > 320) return;
     const slot = (cycle - 257) >> 3;
     switch ((cycle - 257) & 7) {
       case 0: this.spriteAleDot(this.fetchAleAddr(0)); break;
@@ -471,12 +554,16 @@ class PPU {
 
   // Fetches occupy dots 1-256/321-336, shifters run one dot behind (2-257/322-337), reloads
   // land at 9,17,...,257 and 329/337.
-  bgFetchAndShiftStep(cycle) {
-    if ((cycle >= 2 && cycle <= 257) || (cycle >= 322 && cycle <= 337)) this.updateBgShifters();
-    if (((cycle - 1) & 7) === 0 && ((cycle >= 9 && cycle <= 257) || cycle === 329 || cycle === 337)) {
-      this.loadBgShifters();
+  // flags: this dot's DOT_FLAGS entry (never 0 here).
+  bgFetchAndShiftStep(cycle, flags) {
+    if ((flags & DOT_SHIFT) !== 0) {
+      this.bgShiftPatternLo = (this.bgShiftPatternLo << 1) | 1;
+      this.bgShiftPatternHi = (this.bgShiftPatternHi << 1) | 1;
+      this.bgShiftAttrLo = (this.bgShiftAttrLo << 1) & 0xFFFF;
+      this.bgShiftAttrHi = (this.bgShiftAttrHi << 1) & 0xFFFF;
     }
-    if ((cycle >= 1 && cycle <= 256) || (cycle >= 321 && cycle <= 336)) {
+    if ((flags & DOT_LOAD) !== 0) this.loadBgShifters();
+    if ((flags & DOT_FETCH) !== 0) {
       switch ((cycle - 1) & 7) {
         case 0:
           this.aleDot(0);
@@ -508,10 +595,10 @@ class PPU {
           this.incrementScrollX();
           break;
       }
-    } else if (cycle === 337 || cycle === 339) {
+    } else if ((flags & DOT_DUMMY_ALE) !== 0) {
       // Dummy nametable fetches at scanline end still drive ALE and the octal latch.
       this.aleDot(0);
-    } else if (cycle === 338 || cycle === 340) {
+    } else if ((flags & DOT_DUMMY_READ) !== 0) {
       this.bgNextTileId = this.readDot(0);
     }
   }
@@ -533,6 +620,12 @@ class PPU {
 
   // ---- CPU-facing registers ($2000-$2007) ----
   cpuRead(address) {
+    // The open bus decays to 0 a fixed time after it was last driven. Only these reads can see
+    // it, so the deadline is checked here instead of counting down every dot.
+    if (this.dotClock >= this.ppuDataBusDecayAt) {
+      this.ppuDataBus = 0;
+      this.ppuDataBusDecayAt = NO_DEADLINE;
+    }
     switch (address) {
       case 0x2002: { // PPUSTATUS - bits 5-7 real, rest open bus
         // Bits 6/5 sample ~2 dots after bit 7, so a read straddling the pre-render clear
@@ -555,7 +648,7 @@ class PPU {
       case 0x2004: { // OAMDATA
         const oamVal = this.oamBusValueAtCycle(OAM_READ_LOOKAHEAD_DOTS);
         this.ppuDataBus = oamVal;
-        this.ppuDataBusDecay = PPU_BUS_DECAY_TICKS;
+        this.ppuDataBusDecayAt = this.dotClock + PPU_BUS_DECAY_TICKS;
         return this.ppuDataBus & 0xFF;
       }
 
@@ -568,6 +661,7 @@ class PPU {
         if (delayedBuffer) {
           this.ppuDataReadAddr = this.v;
           this.ppuDataReadDelay = PPUDATA_READ_DELAY_DOTS;
+          this.dotEvents = true;
         } else {
           this.readBuffer = (this.v >= 0x3F00) ? this.peekNametable((this.v - 0x1000) & 0x2FFF) : this.ppuRead(this.v);
         }
@@ -587,7 +681,7 @@ class PPU {
         }
         this.clockA12(this.v); // the increment itself can pulse A12
         this.ppuDataBus = data & 0xFF;
-        this.ppuDataBusDecay = PPU_BUS_DECAY_TICKS;
+        this.ppuDataBusDecayAt = this.dotClock + PPU_BUS_DECAY_TICKS;
         return data & 0xFF;
       }
 
@@ -599,7 +693,7 @@ class PPU {
   cpuWrite(address, data) {
     const val = data & 0xFF;
     this.ppuDataBus = val;
-    this.ppuDataBusDecay = PPU_BUS_DECAY_TICKS;
+    this.ppuDataBusDecayAt = this.dotClock + PPU_BUS_DECAY_TICKS;
     switch (address) {
       case 0x2000: // PPUCTRL
         if (this.warmupDotsRemaining > 0) break;
@@ -611,6 +705,7 @@ class PPU {
         if (this.warmupDotsRemaining > 0) break;
         this.pendingMaskValue = val;
         this.pendingMaskDelay = PPUMASK_WRITE_DELAY_DOTS;
+        this.dotEvents = true;
         break;
       case 0x2003: // OAMADDR
         this.oamaddr = val;
@@ -651,6 +746,7 @@ class PPU {
           if ((this.ppumask & 0x18) !== 0 && (this.scanline <= 239 || this.scanline === 261)) {
             this.pendingVValue = this.t;
             this.pendingVDelay = PPUADDR_WRITE_DELAY_DOTS;
+            this.dotEvents = true;
           } else {
             this.v = this.t;
             this.clockA12(this.v);
@@ -734,9 +830,139 @@ class PPU {
 
   // One PPU dot.
   step() {
-    this.cycle++;
+    const cycle = ++this.cycle;
     this.dotClock++;
 
+    // A delayed $2007 read lands on this dot when its countdown runs out (see runDotEvents).
+    let dataRead = false;
+    if (this.dotEvents) {
+      this.runDotEvents();
+      dataRead = this.ppuDataReadThisDot;
+    }
+
+    const scanline = this.scanline;
+
+    // ---- Post-render and VBlank lines (240-260): the PPU is idle apart from the flags ----
+    if (scanline > 239 && scanline !== 261) {
+      if (dataRead) this.finishPpuDataRead();
+      if (cycle >= 341) {
+        this.cycle = 0;
+        this.scanline = scanline + 1;
+        // nmiVblLevel drops at 261/0, one dot before the $2002 bits clear at dot 1.
+        if (scanline === 260) {
+          this.nmiVblLevel = false;
+          this.updateNmiLine();
+        }
+      } else if (cycle === 1 && scanline === 241) {
+        // VBlank starts at scanline 241, cycle 1
+        this.vblankStarted = true; // marks the frame boundary even when suppressed
+        if (!this.suppressVblSet) {
+          this.ppustatus |= 0x80;
+          this.nmiVblLevel = true;
+          this.pendingVblNmiEdge = true;
+          this.dotEvents = true;
+        }
+        this.suppressVblSet = false;
+      }
+      return;
+    }
+
+    // ---- Visible lines (0-239) and the pre-render line (261) ----
+    const renderingEnabled = (this.ppumask & 0x18) !== 0;
+
+    if (this.oamCorruptionPending) this.maybePerformOamCorruption();
+
+    // Shift before sample; gated on bg OR sprites since shifters still run with only sprites shown.
+    if (renderingEnabled) {
+      const flags = DOT_FLAGS[cycle];
+      if (flags !== 0) this.bgFetchAndShiftStep(cycle, flags);
+      else if (cycle >= 257 && cycle <= 320) this.spriteFetchAleStep(cycle);
+      if (cycle === 257) this.spriteFetchAleStep(cycle); // dot 257 both shifts and starts the sprite fetches
+    }
+    if (dataRead) this.finishPpuDataRead();
+
+    if (cycle <= 256) {
+      // Sprite units clock on pre-render and with rendering off too (free-running counters).
+      // (Outside dots 1-256 nothing reads the units' outputs: renderPixel only runs on those dots.)
+      if (this.sprActiveCount === 0) {
+        this.sprLazyOwed++; // every unit is empty: nothing to draw, they are just owed this dot
+        this.sprAnyOut = 0;
+      } else {
+        this.clockSpriteUnits(renderingEnabled);
+      }
+      // Evaluation walking all of OAM is what refreshes the DRAM.
+      if (cycle === 256 && renderingEnabled) this.oamRefreshAll();
+
+      if (scanline <= 239) {
+        if (cycle === 1) this.prepareScanline(scanline);
+        this.renderPixel(scanline, cycle - 1);
+      }
+    }
+
+    if (renderingEnabled) {
+      if (cycle <= 256) {
+        // Sprite evaluation (65-256) runs with bg OR sprites enabled.
+        if (cycle >= 65) {
+          if (cycle === 65 && this.evalStartedForScanline !== scanline) {
+            this.startSpriteEvaluation(scanline);
+            this.evalStartedForScanline = scanline;
+          }
+          if ((cycle & 1) === 1) {
+            // oamBusValueAtCycle() may already have run this step early.
+            const expectedSteps = ((cycle - 65) >> 1) + 1;
+            if (this.evalStepsExecuted < expectedSteps) {
+              this.stepSpriteEvaluation();
+              this.evalStepsExecuted++;
+            }
+          } else if (cycle === 256) {
+            this.incrementY(); // Y increments at 256
+          }
+        }
+      } else if (cycle <= 320) {
+        if (cycle === 257) {
+          this.v = (this.v & ~0x041F) | (this.t & 0x041F); // horizontal t->v copy
+          // MMC3 A12 approximation: the pattern-table half changes at the sprite fetches (dot 257,
+          // PPUCTRL bit 3) and the BG prefetch (dot 321, bit 4); only a rising edge clocks.
+          const newRenderA12 = ((this.ppuctrl & 0x08) !== 0);
+          if (newRenderA12 && !this.renderA12 && this.bus !== null) this.bus.clockMapperIRQ();
+          this.renderA12 = newRenderA12;
+        } else if (scanline === 261 && cycle >= 280 && cycle <= 304) {
+          this.v = (this.v & ~0x7BE0) | (this.t & 0x7BE0); // vertical copy on pre-render 280-304
+        }
+        // OAMADDR is held at 0 throughout the sprite-fetch window (257-320).
+        this.oamaddr = 0;
+        if (((cycle - 257) & 7) === 7) this.fetchSpriteSlot((cycle - 257) >> 3);
+      } else if (cycle === 321) {
+        const newRenderA12 = ((this.ppuctrl & 0x10) !== 0);
+        if (newRenderA12 && !this.renderA12 && this.bus !== null) this.bus.clockMapperIRQ();
+        this.renderA12 = newRenderA12;
+      } else if (cycle === 339) {
+        // Dot 339 releases the sprite units back to counting.
+        this.sprFlushLazy();
+        this.sprHalted.fill(0);
+      }
+    }
+
+    if (cycle >= 340) {
+      // Odd-frame dot skip: with rendering on, every other pre-render line ends at dot 339.
+      if (cycle >= 341 || (scanline === 261 && this.oddFrame && renderingEnabled)) {
+        this.cycle = 0;
+        if (scanline === 261) {
+          this.scanline = 0;
+          this.oddFrame = !this.oddFrame;
+        } else {
+          this.scanline = scanline + 1;
+        }
+      }
+    } else if (cycle === 1 && scanline === 261) {
+      // VBlank, sprite-0-hit and overflow all clear here, not at VBlank start.
+      this.ppustatus &= ~0xE0;
+    }
+  }
+
+  // The start-of-dot countdowns that are only occasionally running: the power-on warm-up, delayed
+  // $2001/$2006 writes, a delayed $2007 read and the VBlank NMI edge.
+  runDotEvents() {
     if (this.warmupDotsRemaining > 0) this.warmupDotsRemaining--;
 
     if (this.pendingMaskDelay > 0 && --this.pendingMaskDelay === 0) this.applyPpuMask(this.pendingMaskValue);
@@ -745,125 +971,41 @@ class PPU {
     this.ppuDataReadThisDot = this.ppuDataReadDelay > 0 && --this.ppuDataReadDelay === 0;
     this.ppuDataReadServiced = false;
 
-    if (this.ppuDataBusDecay > 0) {
-      this.ppuDataBusDecay--;
-      if (this.ppuDataBusDecay === 0) this.ppuDataBus = 0;
-    }
-
     if (this.pendingVblNmiEdge) {
       this.pendingVblNmiEdge = false;
       this.updateNmiLine();
     }
 
-    const renderingEnabled = (this.ppumask & 0x18) !== 0;
-    const visibleOrPrerender = this.scanline <= 239 || this.scanline === 261;
-    const cycle = this.cycle;
+    // Stay armed while anything is still counting; a $2007 read landing on this dot needs the
+    // next dot to clear its flags again.
+    this.dotEvents = this.warmupDotsRemaining > 0 || this.pendingMaskDelay > 0 || this.pendingVDelay > 0
+      || this.ppuDataReadDelay > 0 || this.ppuDataReadThisDot;
+  }
 
-    if (this.oamCorruptionPending) this.maybePerformOamCorruption();
-
-    // Shift before sample; gated on bg OR sprites since shifters still run with only sprites shown.
-    if (renderingEnabled && visibleOrPrerender) {
-      this.bgFetchAndShiftStep(cycle);
-      this.spriteFetchAleStep(cycle);
+  // The three dots of one CPU cycle. Deep in VBlank with nothing pending a dot only advances the
+  // counters, so all three are taken in one go.
+  step3() {
+    const scanline = this.scanline, cycle = this.cycle;
+    if (scanline >= 240 && scanline <= 260 && cycle >= 1 && cycle <= 337 && !this.dotEvents) {
+      this.cycle = cycle + 3;
+      this.dotClock += 3;
+      return;
     }
-    // No fetch hijacked this Read, so the buffer fills from the requested address.
-    if (this.ppuDataReadThisDot && !this.ppuDataReadServiced) {
+    this.step();
+    this.step();
+    this.step();
+  }
+
+  // A delayed $2007 read that no fetch hijacked fills the buffer from the requested address; the
+  // address increment was held back with it.
+  finishPpuDataRead() {
+    if (!this.ppuDataReadServiced) {
       const a = this.ppuDataReadAddr;
       this.readBuffer = (a >= 0x3F00) ? this.peekNametable((a - 0x1000) & 0x2FFF) : this.ppuRead(a);
     }
-    if (this.ppuDataReadThisDot && this.ppuDataIncPending) {
+    if (this.ppuDataIncPending) {
       this.ppuDataIncPending = false;
       this.incrementVramAddressAfterCpuAccess();
-    }
-    // Sprite units clock on pre-render and with rendering off too (free-running counters).
-    if (visibleOrPrerender && cycle >= 1 && cycle <= 256) {
-      this.clockSpriteUnits(renderingEnabled);
-      // Evaluation walking all of OAM is what refreshes the DRAM.
-      if (cycle === 256 && renderingEnabled) this.oamRefreshAll();
-    }
-    // (Outside that window nothing reads the units' outputs: renderPixel only runs on dots 1-256.)
-
-    if (this.scanline <= 239) {
-      if (cycle === 1) this.prepareScanline(this.scanline);
-      if (cycle >= 1 && cycle <= 256) this.renderPixel(this.scanline, cycle - 1);
-    }
-
-    // Y increments at 256, horizontal t->v copy at 257, vertical copy on pre-render 280-304.
-    if (renderingEnabled && visibleOrPrerender) {
-      if (cycle === 256) this.incrementY();
-      if (cycle === 257) {
-        this.v = (this.v & ~0x041F) | (this.t & 0x041F); // horizontal bits
-      }
-      if (this.scanline === 261 && cycle >= 280 && cycle <= 304) {
-        this.v = (this.v & ~0x7BE0) | (this.t & 0x7BE0); // vertical bits
-      }
-      // MMC3 A12 approximation: the pattern-table half changes at the sprite fetches (dot 257,
-      // PPUCTRL bit 3) and the BG prefetch (dot 321, bit 4); only a rising edge clocks.
-      if (cycle === 257) {
-        const newRenderA12 = ((this.ppuctrl & 0x08) !== 0);
-        if (newRenderA12 && !this.renderA12 && this.bus !== null) this.bus.clockMapperIRQ();
-        this.renderA12 = newRenderA12;
-      }
-      if (cycle === 321) {
-        const newRenderA12 = ((this.ppuctrl & 0x10) !== 0);
-        if (newRenderA12 && !this.renderA12 && this.bus !== null) this.bus.clockMapperIRQ();
-        this.renderA12 = newRenderA12;
-      }
-
-      // Sprite evaluation (65-256) and fetch (257-320) run with bg OR sprites enabled.
-      if (cycle === 65 && this.evalStartedForScanline !== this.scanline) {
-        this.startSpriteEvaluation(this.scanline);
-        this.evalStartedForScanline = this.scanline;
-      }
-      if (cycle >= 65 && cycle <= 255 && (cycle & 1) === 1) {
-        // oamBusValueAtCycle() may already have run this step early.
-        const expectedSteps = ((cycle - 65) >> 1) + 1;
-        if (this.evalStepsExecuted < expectedSteps) {
-          this.stepSpriteEvaluation();
-          this.evalStepsExecuted++;
-        }
-      }
-      // OAMADDR is held at 0 throughout the sprite-fetch window.
-      if (cycle >= 257 && cycle <= 320) {
-        this.oamaddr = 0;
-        if (((cycle - 257) & 7) === 7) this.fetchSpriteSlot((cycle - 257) >> 3);
-      }
-      // Dot 339 releases the sprite units back to counting.
-      if (cycle === 339) this.sprHalted.fill(0);
-    }
-
-    // Odd-frame dot skip: with rendering on, every other pre-render line ends at dot 339.
-    const skipLastDot = this.scanline === 261 && cycle === 340 && this.oddFrame && renderingEnabled;
-
-    if (cycle >= 341 || skipLastDot) {
-      this.cycle = 0;
-      this.scanline++;
-      if (this.scanline >= 262) {
-        this.scanline = 0;
-        this.oddFrame = !this.oddFrame;
-      }
-      // nmiVblLevel drops at 261/0, one dot before the $2002 bits clear at dot 1.
-      if (this.scanline === 261) {
-        this.nmiVblLevel = false;
-        this.updateNmiLine();
-      }
-    }
-
-    // VBlank starts at scanline 241, cycle 1
-    if (this.scanline === 241 && this.cycle === 1) {
-      this.vblankStarted = true; // marks the frame boundary even when suppressed
-      if (!this.suppressVblSet) {
-        this.ppustatus |= 0x80;
-        this.nmiVblLevel = true;
-        this.pendingVblNmiEdge = true;
-      }
-      this.suppressVblSet = false;
-    }
-
-    if (this.scanline === 261 && this.cycle === 1) {
-      this.ppustatus &= ~0x80;
-      this.ppustatus &= ~0x40; // sprite-0-hit clears here, not at VBlank start
-      this.ppustatus &= ~0x20;
     }
   }
 
@@ -1067,6 +1209,12 @@ class PPU {
   // Loads a sprite unit at the last dot of its slot (264,272,...,320) so PPUCTRL is sampled as
   // late as real timing allows; an unclaimed ($FF) slot loads transparent.
   fetchSpriteSlot(slot) {
+    this.sprFlushLazy();
+    this.loadSpriteSlot(slot);
+    this.sprClassifyUnit(slot);
+  }
+
+  loadSpriteSlot(slot) {
     const base = slot * 4;
     const y = this.secondaryOam[base];
     const n = slot;
@@ -1109,8 +1257,12 @@ class PPU {
   clockSpriteUnits(renderingEnabled) {
     const halted = this.sprHalted, counter = this.sprCounter, out = this.sprPixelOut;
     const lo = this.sprShiftLo, hi = this.sprShiftHi;
+    // Units with empty shifters output nothing; they are just owed this dot (see sprFlushLazy).
+    this.sprLazyOwed++;
+    const active = this.sprActive, count = this.sprActiveCount;
     let any = 0;
-    for (let i = 0; i < MAX_ROW_SPRITES; i++) {
+    for (let k = 0; k < count; k++) {
+      const i = active[k];
       if (halted[i] === 0) {
         if (counter[i] !== 0) { counter[i]--; out[i] = 0; continue; }
         halted[i] = 1;
@@ -1148,14 +1300,9 @@ class PPU {
       bgOpaque = false;
     } else {
       // fineX selects this dot's bit from the 16-bit shifters, same mux as hardware.
-      const bitMux = 0x8000 >> this.fineX;
-      const bit0 = (this.bgShiftPatternLo & bitMux) !== 0 ? 1 : 0;
-      const bit1 = (this.bgShiftPatternHi & bitMux) !== 0 ? 1 : 0;
-      const pixelVal = (bit1 << 1) | bit0;
-
-      const pal0 = (this.bgShiftAttrLo & bitMux) !== 0 ? 1 : 0;
-      const pal1 = (this.bgShiftAttrHi & bitMux) !== 0 ? 1 : 0;
-      const paletteGroup = (pal1 << 1) | pal0;
+      const bit = 15 - this.fineX;
+      const pixelVal = (((this.bgShiftPatternHi >> bit) & 1) << 1) | ((this.bgShiftPatternLo >> bit) & 1);
+      const paletteGroup = (((this.bgShiftAttrHi >> bit) & 1) << 1) | ((this.bgShiftAttrLo >> bit) & 1);
 
       // Same as ppuRead($3F00 + ...): entries 0 of each group mirror down to $3F00/04/08/0C.
       const paletteIndex = (pixelVal === 0) ? (pal[0] & 0x3F) : (pal[paletteGroup * 4 + pixelVal] & 0x3F);

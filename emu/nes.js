@@ -411,9 +411,7 @@ class Console {
   clockCycle() {
     this.apu.clock();
     this.cpu.step();
-    this.ppu.step();
-    this.ppu.step();
-    this.ppu.step();
+    this.ppu.step3();
   }
 
   // Runs until the PPU reports VBlank start rather than a fixed cycle count - a real NTSC frame
@@ -423,9 +421,7 @@ class Console {
     do {
       apu.clock();
       cpu.step();
-      ppu.step();
-      ppu.step();
-      ppu.step();
+      ppu.step3();
     } while (!ppu.consumeVBlankStart());
   }
 

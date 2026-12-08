@@ -832,6 +832,12 @@ const MMC5_LENGTH_TABLE = [10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12,
 const MMC5_DUTY = [[0, 1, 0, 0, 0, 0, 0, 0], [0, 1, 1, 0, 0, 0, 0, 0], [0, 1, 1, 1, 1, 0, 0, 0], [1, 0, 0, 1, 1, 1, 1, 1]];
 const MMC5_PULSE_FIELDS = ["duty", "volume", "lengthCounter", "period", "timer", "seq", "halt", "constant", "enabled", "envStart", "envDivider", "envDecay"];
 
+// The MMC5 mixer's two curves, precomputed for every pulse sum (0-30) and PCM level (0-255).
+const MMC5_PULSE_MIX = new Float64Array(31);
+for (let p = 1; p < 31; p++) MMC5_PULSE_MIX[p] = 95.88 / ((8128.0 / p) + 100.0);
+const MMC5_PCM_MIX = new Float64Array(256);
+for (let v = 1; v < 256; v++) MMC5_PCM_MIX[v] = 159.79 / (1.0 / ((v / 2.0) / 22638.0) + 100.0);
+
 // A 2A03 pulse channel minus the sweep unit (so no muting of periods below 8)
 class Mmc5Pulse {
   constructor() { this.reset(); }
@@ -1322,10 +1328,7 @@ class MapperMMC5 extends Mapper {
 
   // Mixed with the same non-linear curves the 2A03 uses for its own pulses/DMC.
   audioOutput() {
-    const p = this.pulse1.output() + this.pulse2.output();
-    const pulseOut = p === 0 ? 0.0 : 95.88 / ((8128.0 / p) + 100.0);
-    const pcmOut = this.pcmOutput === 0 ? 0.0 : 159.79 / (1.0 / ((this.pcmOutput / 2.0) / 22638.0) + 100.0);
-    return pulseOut + pcmOut;
+    return MMC5_PULSE_MIX[this.pulse1.output() + this.pulse2.output()] + MMC5_PCM_MIX[this.pcmOutput];
   }
 
   saveState() {
