@@ -326,10 +326,9 @@ class CPU {
       this.dmcDummyReadAddr = this.oamFrozenAddr;
       this.stallCycles = 1;
       this.oamDmaStall = true;
-    } else {
-      // Nothing pending - resume fetching the next opcode immediately.
-      this.pollInterrupts();
     }
+    // No interrupt re-poll here: the poll that decides what follows the DMA already happened on
+    // the $4014 write cycle, so an IRQ arriving mid-DMA is only seen by the next instruction's own poll.
   }
 
   // Called once per cycle to decide whether a pending DMC request can start halting now.
@@ -582,11 +581,7 @@ class CPU {
         if (this.apu !== null) this.apu.dmcDmaCompleted(value);
       }
     }
-    // Re-poll as RDY goes high after OAM DMA so an IRQ raised mid-DMA isn't missed (not after a DMC halt).
-    if (this.stallCycles === 0 && this.oamDmaStall) {
-      this.oamDmaStall = false;
-      this.pollInterrupts();
-    }
+    if (this.stallCycles === 0 && this.oamDmaStall) this.oamDmaStall = false;
     this.totalCycles++;
     this.dmcParityCycles++;
     if (this.bus !== null) this.bus.cpuCycle();

@@ -18,6 +18,7 @@ const ZAPPER_DETECT_RADIUS = 1;
 // The sensor can only ever look back this many rows from the bottom of the screen once a frame
 // has ended, so these are the only screen rows a savestate has to remember.
 const ZAPPER_FIRST_SAVED_ROW = 240 - ZAPPER_PERSISTENCE_SCANLINES;
+const CPU_RESET_CYCLES = 7;
 
 class Zapper {
   constructor(ppu) {
@@ -114,6 +115,11 @@ class Bus {
     this.strobedThisFrame = false;
     // Cycle the $4016 strobe line was last asserted; used to check if a "put" cycle occurred
     this.strobeHighSince = 0;
+    // CPU cycle of the last read of each controller port. The shift register is clocked by the
+    // falling edge of /OE, which stays low across back-to-back reads of the same port, so a DMC
+    // DMA halt's repeated dummy reads of $4016 shift the controller only once.
+    this.lastJoyRead1 = -2;
+    this.lastJoyRead2 = -2;
 
     this.ppu.connectBus(this);
     this.apu.connectBus(this);
@@ -152,7 +158,10 @@ class Bus {
   }
 
   connectCPU(cpu) { this.cpu = cpu; }
-  insertCartridge(cart) { this.cartridge = cart; }
+  insertCartridge(cart) {
+    this.cartridge = cart;
+    this.ppu.a12Used = cart.mapper.usesPpuA12();
+  }
 
   // Reset button: RAM, A/X/Y, PPU VRAM/OAM/palette and mapper state are left alone;
   // the CPU re-runs its reset sequence, the PPU is held in reset and the APU is silenced.
@@ -160,14 +169,40 @@ class Bus {
     if (this.cpu !== null) this.cpu.reset();
     this.ppu.reset();
     this.apu.softReset();
+    this.runCpuResetSequence(0);
+  }
+
+  // The 6502 spends 7 cycles in its reset sequence before the first instruction is fetched, and
+  // the PPU is already counting dots through them. The CPU core jumps straight to the reset
+  // vector, so the PPU gets those cycles here. extraDots (0-2) shifts the CPU/PPU clock alignment,
+  // which a real console settles by chance at power-on; 0 is what every deterministic boot uses.
+  runCpuResetSequence(extraDots) {
+    for (let i = 0; i < CPU_RESET_CYCLES * 3 + extraDots; i++) this.ppu.step();
   }
 
   // Full power-on. Used by the TAS Maker's replay-from-power-on so replays of the same input
   // log always land on identical state. The cartridge goes first so the CPU reads its reset
   // vector through the mapper's power-on banking.
-  hardReset() {
+  hardReset() { this.powerOn(NES.PPU.POWER_ON_STATUS, 0, false); }
+
+  // Power-on the way a real console does it, with what hardware leaves to chance picked at
+  // random: the PPU's VBlank / sprite overflow flags, the CPU/PPU clock alignment, and a little
+  // noise in work RAM (about 1 byte in 50 gets one flipped bit). Only for free play: anything
+  // that replays recorded input must use hardReset() or it can desync.
+  hardResetRandomized() {
+    const status = (Math.random() < 0.5 ? 0x80 : 0) | (Math.random() < 0.5 ? 0x20 : 0);
+    this.powerOn(status, (Math.random() * 3) | 0, true);
+  }
+
+  powerOn(ppuPowerOnStatus, alignmentDots, ramNoise) {
     if (this.cartridge !== null) this.cartridge.hardReset();
     NES.fillPowerOnPattern(this.ram);
+    if (ramNoise) {
+      const ram = this.ram;
+      for (let i = 0; i < ram.length; i++) {
+        if (((Math.random() * 50) | 0) === 0) ram[i] ^= 1 << ((Math.random() * 8) | 0);
+      }
+    }
     this.controller1 = 0;
     this.controller2 = 0;
     this.controller1Shift = 0;
@@ -175,9 +210,12 @@ class Bus {
     this.strobedThisFrame = false;
     this.controllerStrobe = false;
     this.strobeHighSince = 0;
+    this.lastJoyRead1 = -2;
+    this.lastJoyRead2 = -2;
     if (this.cpu !== null) this.cpu.powerOn();
-    this.ppu.hardReset();
+    this.ppu.hardReset(ppuPowerOnStatus);
     this.apu.reset();
+    this.runCpuResetSequence(alignmentDots);
   }
 
   cpuRead(address) {
@@ -195,7 +233,9 @@ class Bus {
         bit = this.controller1 & 0x01;
       } else {
         bit = this.controller1Shift & 0x01;
-        this.controller1Shift = (this.controller1Shift >> 1) | 0x80;
+        const now = this.cpu.totalCycles;
+        if (now !== this.lastJoyRead1 + 1) this.controller1Shift = (this.controller1Shift >> 1) | 0x80;
+        this.lastJoyRead1 = now;
       }
       return (this.cpuOpenBus() & 0xE0) | bit;
     }
@@ -207,7 +247,9 @@ class Bus {
         bit = this.controller2 & 0x01;
       } else {
         bit = this.controller2Shift & 0x01;
-        this.controller2Shift = (this.controller2Shift >> 1) | 0x80;
+        const now = this.cpu.totalCycles;
+        if (now !== this.lastJoyRead2 + 1) this.controller2Shift = (this.controller2Shift >> 1) | 0x80;
+        this.lastJoyRead2 = now;
       }
       return (this.cpuOpenBus() & 0xE0) | bit;
     }
@@ -311,6 +353,7 @@ class Bus {
       controllerStrobe: this.controllerStrobe,
       strobedThisFrame: this.strobedThisFrame,
       strobeHighSince: this.strobeHighSince,
+      lastJoyRead1: this.lastJoyRead1, lastJoyRead2: this.lastJoyRead2,
       // Only a Zapper reads the screen back, so only then does a savestate need its light pattern.
       zapper: this.zapper !== null && this.zapperAttached()
         ? { x: this.zapper.aimX, y: this.zapper.aimY, trigger: this.zapper.trigger, light: this.zapper.snapshotLight() }
@@ -329,6 +372,8 @@ class Bus {
     this.controllerStrobe = s.controllerStrobe;
     this.strobedThisFrame = s.strobedThisFrame;
     this.strobeHighSince = s.strobeHighSince;
+    this.lastJoyRead1 = s.lastJoyRead1 !== undefined ? s.lastJoyRead1 : -2;
+    this.lastJoyRead2 = s.lastJoyRead2 !== undefined ? s.lastJoyRead2 : -2;
     if (this.zapper !== null && s.zapper) {
       this.zapper.setState(s.zapper.x, s.zapper.y, s.zapper.trigger);
       this.zapper.restoreLight(s.zapper.light);
@@ -360,9 +405,9 @@ class Bus {
     else ciram[address & 0x7FF] = data;
   }
 
-  // Called on every PPU A12 rising edge (real or approximated) to drive MMC3-style scanline counters
-  clockMapperIRQ() {
-    if (this.cartridge !== null) this.cartridge.mapper.ppuA12Rise();
+  // Called whenever PPU address line A12 changes level, to drive MMC3-style scanline counters
+  ppuA12(high) {
+    if (this.cartridge !== null) this.cartridge.mapper.ppuA12(high);
   }
 
   // One CPU cycle elapsed; boards with cycle-counting timers advance here
@@ -397,12 +442,13 @@ class Console {
   romLoaded() { return this.bus.hasCartridge(); }
 
   // romBytes: Uint8Array of a .nes file. Throws an Error with a readable message if it can't be used.
-  // Inserting a cartridge is a power-on, not a reset-button press.
-  loadRom(romBytes) {
+  // Inserting a cartridge is a power-on, not a reset-button press. randomPowerOn boots with
+  // hardware's unpredictable power-on state (free play only; see Bus.hardResetRandomized).
+  loadRom(romBytes, randomPowerOn) {
     const cart = new NES.Cartridge(romBytes);
     cart.connectCPU(this.cpu);
     this.bus.insertCartridge(cart);
-    this.bus.hardReset();
+    if (randomPowerOn) this.bus.hardResetRandomized(); else this.bus.hardReset();
     return cart;
   }
 

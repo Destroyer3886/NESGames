@@ -5,6 +5,20 @@
 "use strict";
 const NES = global.NES || (global.NES = {});
 
+// At power-on and reset the frame counter behaves as if $4017 had been written 9-12 CPU cycles
+// before the first instruction runs. The CPU here starts on the reset vector at once, so the
+// sequencer is given the head start.
+const RESET_FRAME_PHASE = 5;
+
+// Applies a channel's parked length reload: dropped if the length clock of the same CPU cycle
+// changed the counter (the clock wins), or if the channel was disabled meanwhile.
+function resolveLengthWrite(ch) {
+  const v = ch.lenReloadPending;
+  ch.lenReloadPending = -1;
+  ch.lenHaltOld = -1;
+  if (v >= 0 && ch.enabled && ch.lengthCounter === ch.lenReloadPrev) ch.lengthCounter = v;
+}
+
 const CPU_HZ = 1789773.0;
 const MAX_RATE_ADJUST = 0.01;
 const RATE_CHECK_INTERVAL = 128; // output samples between rate checks
@@ -97,7 +111,8 @@ class Envelope {
 // Pulse channel
 // -----------------------------------------------------------------
 const PULSE_FIELDS = ["enabled", "duty", "lengthHalt", "sweepEnabled", "sweepNegate", "sweepReload",
-  "sweepPeriod", "sweepShift", "sweepDivider", "timerPeriod", "timerValue", "sequencePos", "lengthCounter"];
+  "sweepPeriod", "sweepShift", "sweepDivider", "timerPeriod", "timerValue", "sequencePos", "lengthCounter",
+  "lenReloadPending", "lenReloadPrev", "lenHaltOld"];
 class Pulse {
   constructor(isPulse1) {
     this.isPulse1 = isPulse1;
@@ -109,10 +124,14 @@ class Pulse {
     this.sweepPeriod = 0; this.sweepShift = 0; this.sweepDivider = 0;
     this.timerPeriod = 0; this.timerValue = 0; this.sequencePos = 0;
     this.lengthCounter = 0;
+    // A length reload / halt write parked until the frame sequencer step of the same CPU cycle
+    // has run (see APU.resolveLengthWrites). -1 = nothing parked.
+    this.lenReloadPending = -1; this.lenReloadPrev = 0; this.lenHaltOld = -1;
   }
 
   writeReg0(val) {
     this.duty = (val >> 6) & 0x03;
+    if (this.lenHaltOld < 0) this.lenHaltOld = this.lengthHalt ? 1 : 0;
     this.lengthHalt = (val & 0x20) !== 0;
     this.envelope.writeControl(val);
   }
@@ -129,7 +148,7 @@ class Pulse {
 
   writeReg3(val) {
     this.timerPeriod = (this.timerPeriod & 0x00FF) | ((val & 0x07) << 8);
-    if (this.enabled) this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+    if (this.enabled) { this.lenReloadPending = LENGTH_TABLE[(val >> 3) & 0x1F]; this.lenReloadPrev = this.lengthCounter; }
     this.envelope.start = true;
     // Hardware restarts the sequencer phase on $4003/$4007 writes.
     this.sequencePos = 0;
@@ -168,7 +187,8 @@ class Pulse {
   }
 
   clockLength() {
-    if (!this.lengthHalt && this.lengthCounter > 0) this.lengthCounter--;
+    const halt = this.lenHaltOld >= 0 ? this.lenHaltOld === 1 : this.lengthHalt;
+    if (!halt && this.lengthCounter > 0) this.lengthCounter--;
   }
 
   output() {
@@ -187,7 +207,8 @@ class Pulse {
 // Triangle channel
 // -----------------------------------------------------------------
 const TRIANGLE_FIELDS = ["enabled", "controlFlag", "linearReloadValue", "linearReloadFlag", "linearCounter",
-  "timerPeriod", "timerValue", "sequencePos", "lengthCounter"];
+  "timerPeriod", "timerValue", "sequencePos", "lengthCounter",
+  "lenReloadPending", "lenReloadPrev", "lenHaltOld"];
 class Triangle {
   constructor() {
     this.enabled = false;
@@ -197,9 +218,13 @@ class Triangle {
     this.linearCounter = 0;
     this.timerPeriod = 0; this.timerValue = 0; this.sequencePos = 0;
     this.lengthCounter = 0;
+    // A length reload / halt write parked until the frame sequencer step of the same CPU cycle
+    // has run (see APU.resolveLengthWrites). -1 = nothing parked.
+    this.lenReloadPending = -1; this.lenReloadPrev = 0; this.lenHaltOld = -1;
   }
 
   writeReg0(val) {
+    if (this.lenHaltOld < 0) this.lenHaltOld = this.controlFlag ? 1 : 0;
     this.controlFlag = (val & 0x80) !== 0;
     this.linearReloadValue = val & 0x7F;
   }
@@ -208,7 +233,7 @@ class Triangle {
 
   writeReg3(val) {
     this.timerPeriod = (this.timerPeriod & 0x00FF) | ((val & 0x07) << 8);
-    if (this.enabled) this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+    if (this.enabled) { this.lenReloadPending = LENGTH_TABLE[(val >> 3) & 0x1F]; this.lenReloadPrev = this.lengthCounter; }
     this.linearReloadFlag = true;
   }
 
@@ -228,7 +253,8 @@ class Triangle {
   }
 
   clockLength() {
-    if (!this.controlFlag && this.lengthCounter > 0) this.lengthCounter--;
+    const halt = this.lenHaltOld >= 0 ? this.lenHaltOld === 1 : this.controlFlag;
+    if (!halt && this.lengthCounter > 0) this.lengthCounter--;
   }
 
   output() { return TRIANGLE_SEQUENCE[this.sequencePos]; }
@@ -240,7 +266,8 @@ class Triangle {
 // -----------------------------------------------------------------
 // Noise channel
 // -----------------------------------------------------------------
-const NOISE_FIELDS = ["enabled", "lengthHalt", "mode", "periodIndex", "timerValue", "shiftRegister", "lengthCounter"];
+const NOISE_FIELDS = ["enabled", "lengthHalt", "mode", "periodIndex", "timerValue", "shiftRegister", "lengthCounter",
+  "lenReloadPending", "lenReloadPrev", "lenHaltOld"];
 class Noise {
   constructor() {
     this.enabled = false;
@@ -251,9 +278,13 @@ class Noise {
     this.timerValue = 0;
     this.shiftRegister = 1;
     this.lengthCounter = 0;
+    // A length reload / halt write parked until the frame sequencer step of the same CPU cycle
+    // has run (see APU.resolveLengthWrites). -1 = nothing parked.
+    this.lenReloadPending = -1; this.lenReloadPrev = 0; this.lenHaltOld = -1;
   }
 
   writeReg0(val) {
+    if (this.lenHaltOld < 0) this.lenHaltOld = this.lengthHalt ? 1 : 0;
     this.lengthHalt = (val & 0x20) !== 0;
     this.envelope.writeControl(val);
   }
@@ -264,7 +295,7 @@ class Noise {
   }
 
   writeReg3(val) {
-    if (this.enabled) this.lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+    if (this.enabled) { this.lenReloadPending = LENGTH_TABLE[(val >> 3) & 0x1F]; this.lenReloadPrev = this.lengthCounter; }
     this.envelope.start = true;
   }
 
@@ -282,7 +313,8 @@ class Noise {
   clockEnvelope() { this.envelope.clock(); }
 
   clockLength() {
-    if (!this.lengthHalt && this.lengthCounter > 0) this.lengthCounter--;
+    const halt = this.lenHaltOld >= 0 ? this.lenHaltOld === 1 : this.lengthHalt;
+    if (!halt && this.lengthCounter > 0) this.lengthCounter--;
   }
 
   output() {
@@ -485,6 +517,8 @@ class APU {
     // may have changed. Derived from the channels, so not part of a savestate.
     this.mixCached = 0.0;
     this.mixDirty = true;
+    // True from a length/halt register write until the next clock() has resolved it.
+    this.lenWritesPending = false;
 
     this.pulse1 = new Pulse(true);
     this.pulse2 = new Pulse(false);
@@ -529,6 +563,7 @@ class APU {
   restore(s) {
     loadFields(APU_FIELDS, s.apu, this);
     this.mixDirty = true;
+    this.lenWritesPending = true;
     this.pulse1.restore(s.pulse1);
     this.pulse2.restore(s.pulse2);
     this.triangle.restore(s.triangle);
@@ -549,7 +584,8 @@ class APU {
     this.frameIrqFlag = false;
     this.frameIrqClearAfterCycle = -1;
     this.frameIrqAssertPending = false;
-    this.frameCycle = 0;
+    this.frameCycle = RESET_FRAME_PHASE;
+    this.lenWritesPending = false;
     this.resetDelay = 0;
     this.apuCycleToggle = false;
     this.sampleCycleAccumulator = 0;
@@ -572,10 +608,26 @@ class APU {
     this.frameIrqFlag = false;
     this.frameIrqClearAfterCycle = -1;
     this.frameIrqAssertPending = false;
-    this.frameCycle = 0;
+    this.frameCycle = RESET_FRAME_PHASE;
+    this.resolveLengthWrites(false);
     this.resetDelay = 0;
     this.apuCycleToggle = false;
     this.updateIrqLine();
+  }
+
+  // A register write and a length clock on the same CPU cycle resolve clock-first: the clock still
+  // sees the old halt flag, and a reload is dropped if that clock changed a non-zero counter. The
+  // frame sequencer step that coincides with a write runs in the next clock() call, so writes are
+  // parked on the channel until that step is done. apply=false just discards them.
+  resolveLengthWrites(apply) {
+    this.lenWritesPending = false;
+    this.mixDirty = true;
+    const chans = [this.pulse1, this.pulse2, this.triangle, this.noise];
+    for (let i = 0; i < 4; i++) {
+      const ch = chans[i];
+      if (apply) resolveLengthWrite(ch);
+      else { ch.lenReloadPending = -1; ch.lenHaltOld = -1; }
+    }
   }
 
   clockQuarterFrame() {
@@ -630,6 +682,7 @@ class APU {
       const fc = ++this.frameCycle;
       if (fc >= 7457 && (fc === 7457 || fc === 14913 || fc === 22371 || fc >= 29828)) this.stepFrameSequencer();
     }
+    if (this.lenWritesPending) this.resolveLengthWrites(true);
 
     // Triangle/DMC are clocked off the raw CPU clock; pulse/noise use the divide-by-2 APU cycle.
     // A timer that runs out here steps its channel's output, which makes the cached mix stale
@@ -772,6 +825,7 @@ class APU {
   cpuWrite(address, data) {
     const val = data & 0xFF;
     this.mixDirty = true; // any register write can change what a channel outputs
+    this.lenWritesPending = true;
     switch (address) {
       case 0x4000: this.pulse1.writeReg0(val); break;
       case 0x4001: this.pulse1.writeReg1(val); break;

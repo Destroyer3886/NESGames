@@ -36,7 +36,8 @@ const VIEW_WIDTH = 256, VIEW_HEIGHT = 240;
 // $2002 read: VBlank latches when M2 rises, but sprite 0 hit/overflow sample ~2 dots later.
 const M2_FALL_LOOKAHEAD_DOTS = 2;
 // OAM is DRAM refreshed only by sprite evaluation; with rendering off a byte decays to $00.
-const OAM_DECAY_DOTS = 180000;
+// ~20 NTSC frames: test ROMs that pass on hardware leave OAM unrefreshed for several frames.
+const OAM_DECAY_DOTS = 1800000;
 // A $2007 read asserts Read 5 dots after the CPU issues it.
 const PPUDATA_READ_DELAY_DOTS = 5;
 // The open bus decays to 0 well under a second.
@@ -51,6 +52,13 @@ const MAX_ROW_SPRITES = 8;
 // $2004 is unbuffered and the CPU's read cycle begins 1 dot after `cycle`.
 const OAM_READ_LOOKAHEAD_DOTS = 1;
 const CONFIRM_M = [1, 2, 0];
+// The cartridge sees each A12 level change this many dots after the PPU puts the address on the
+// bus (calibrated against blargg's mmc3_test "4-scanline_timing").
+const A12_CART_DELAY_DOTS = 2;
+const A12_HISTORY_MASK = (1 << A12_CART_DELAY_DOTS) - 1;
+// The NMI line's rising edge reaches the CPU's edge detector 2 dots after the $2002 VBlank flag sets.
+const VBL_NMI_EDGE_DELAY_DOTS = 2;
+const POWER_ON_STATUS = 0xA0;
 
 // What the background fetch pipeline does on each dot of a rendering scanline, looked up by dot
 // instead of worked out with range checks every time. Fetches occupy dots 1-256/321-336, the
@@ -75,10 +83,12 @@ const DEFAULTS = {
   ppuctrl: 0, ppumask: 0, ppustatus: 0, oamaddr: 0, oamdata: 0, ppuscroll: 0, ppuaddr: 0, ppudata: 0,
   // Loopy registers: v = current VRAM address, t = staging, w = write toggle (addressLatch).
   addressLatch: false, v: 0, t: 0, fineX: 0,
-  a12: false, renderA12: false,
+  // a12: level of address line A12 on the PPU bus; a12History: its last dots' levels;
+  // a12AtCart: the level last reported to the cartridge.
+  a12: false, a12History: 0, a12AtCart: false,
   readBuffer: 0,
   octalLatch: 0, ppuDataReadThisDot: false, ppuDataReadServiced: false,
-  ppuDataReadDelay: 0, ppuDataReadAddr: 0, ppuDataIncPending: false,
+  ppuDataReadDelay: 0, ppuDataReadBusyDots: 0, ppuDataReadAddr: 0, ppuDataIncPending: false,
   // ppuDataBusDecayAt: the dotClock value at which the open bus has decayed to 0.
   ppuDataBus: 0, ppuDataBusDecayAt: PPU_BUS_DECAY_TICKS,
   cycle: 0, scanline: 0,
@@ -87,7 +97,7 @@ const DEFAULTS = {
   oddFrame: false,
   dotClock: 0,
   sprFetchLo: 0, sprFetchHi: 0,
-  pendingVblNmiEdge: false,
+  pendingVblNmiEdge: false, pendingVblNmiDelay: 0, skipDotLatched: false,
   pendingMaskValue: 0, pendingMaskDelay: 0,
   pendingVValue: 0, pendingVDelay: 0,
   evalAddr: 0, evalCopyRemaining: 0, evalSecCount: 0, evalSpritesScanned: 0,
@@ -126,12 +136,14 @@ class PPU {
     this.t = 0;
     this.fineX = 0;
     this.a12 = false;
-    this.renderA12 = false;
+    this.a12History = 0;
+    this.a12AtCart = false;
     this.readBuffer = 0;
     this.octalLatch = 0;
     this.ppuDataReadThisDot = false;
     this.ppuDataReadServiced = false;
     this.ppuDataReadDelay = 0;
+    this.ppuDataReadBusyDots = 0;
     this.ppuDataReadAddr = 0;
     this.ppuDataIncPending = false;
     this.ppuDataBus = 0;
@@ -148,6 +160,8 @@ class PPU {
     this.sprFetchLo = 0;
     this.sprFetchHi = 0;
     this.pendingVblNmiEdge = false;
+    this.pendingVblNmiDelay = 0;
+    this.skipDotLatched = false;
     this.pendingMaskValue = 0;
     this.pendingMaskDelay = 0;
     this.pendingVValue = 0;
@@ -216,6 +230,11 @@ class PPU {
     // True while any of the rarely-pending per-dot countdowns is running (see runDotEvents), so the
     // common dot pays for one check instead of one per countdown. Derived, not part of a savestate.
     this.dotEvents = true;
+    // True while an A12 level change is still travelling to the cartridge (see reportA12ToCartridge).
+    this.a12Watch = false;
+    // False when the inserted cartridge ignores A12 (everything but MMC3-style boards): the line
+    // is then not tracked at all, which nothing can observe. Set by Bus.insertCartridge.
+    this.a12Used = true;
 
     this.sprLazyMask = 0xFF;
     this.sprLazyOwed = 0;
@@ -314,11 +333,36 @@ class PPU {
     }
   }
 
-  // Clocks the mapper IRQ counter on an A12 0->1 edge (CPU-side $2006/$2007 accesses).
-  clockA12(address) {
-    const newA12 = (address & 0x1000) !== 0;
-    if (newA12 && !this.a12 && this.bus !== null) this.bus.clockMapperIRQ();
-    this.a12 = newA12;
+  // Address line A12 on the PPU bus, which the cartridge watches (MMC3's scanline counter). While
+  // rendering the bus carries each fetch's address; otherwise it carries v, so $2006/$2007
+  // accesses move it too.
+  setBusA12(address) {
+    if (!this.a12Used) return;
+    const high = (address & 0x1000) !== 0;
+    if (high !== this.a12) {
+      this.a12 = high;
+      this.a12Watch = true;
+    }
+  }
+
+  // Once per dot, before the dot's own work, while a level change is in transit: the cartridge
+  // sees A12 as it was A12_CART_DELAY_DOTS ago.
+  reportA12ToCartridge() {
+    const a12 = this.a12;
+    const history = ((this.a12History << 1) | (a12 ? 1 : 0)) & A12_HISTORY_MASK;
+    this.a12History = history;
+    const level = (history & (1 << (A12_CART_DELAY_DOTS - 1))) !== 0;
+    if (level !== this.a12AtCart) {
+      this.a12AtCart = level;
+      if (this.bus !== null) this.bus.ppuA12(level);
+    }
+    // Settled once every remembered dot agrees with the bus: nothing more to report until it moves.
+    if (history === (a12 ? A12_HISTORY_MASK : 0)) this.a12Watch = false;
+  }
+
+  // True while the fetch logic, not v, is driving the address bus.
+  fetchesOwnBus() {
+    return (this.ppumask & 0x18) !== 0 && (this.scanline <= 239 || this.scanline === 261);
   }
 
   // NMI line = AND(VBlank flag, PPUCTRL bit 7), edge-triggered into the CPU.
@@ -353,10 +397,14 @@ class PPU {
   // Cold boot: PPUSTATUS $A0, OAMADDR/PPUADDR $00, CIRAM $FF, palette RAM at its observed boot contents,
   // OAM fully decayed to $00. Every internal latch goes back to its initial value too, so a replay
   // from power-on always starts from exactly the same machine state.
-  hardReset() {
+  // powerOnStatus: PPUSTATUS at power-on. On hardware the VBlank and sprite overflow flags come up
+  // in an unpredictable state (sprite 0 hit is always clear); the default gives reproducible boots.
+  hardReset(powerOnStatus) {
+    if (powerOnStatus === undefined) powerOnStatus = POWER_ON_STATUS;
     Object.assign(this, DEFAULTS);
+    this.a12Watch = false;
     this.reset();
-    this.ppustatus = 0xA0;
+    this.ppustatus = powerOnStatus & 0xA0;
     this.oamaddr = 0; this.ppuaddr = 0; this.v = 0;
     this.nametables.fill(0xFF);
     for (let i = 0; i < 32; i++) this.paletteRam[i] = PALETTE_POWER_ON[i];
@@ -399,6 +447,10 @@ class PPU {
     }
     this.sprReclassify();
     this.dotEvents = true;
+    this.a12Watch = true;
+    // Only meaningful within one dot; a checkpoint is never taken mid-dot.
+    this.ppuDataReadThisDot = false;
+    this.ppuDataReadServiced = false;
     for (let j = 0; j < MEMORY_LAYOUT.length; j++) {
       const m = MEMORY_LAYOUT[j];
       this[m[0]].set(s.mem.subarray(m[1], m[1] + m[2]));
@@ -469,16 +521,19 @@ class PPU {
 
   // ALE dot: if a $2007 Read lands on the same dot, the latch keeps its stale low byte.
   aleDot(phase) {
+    const addr = this.fetchAleAddr(phase);
+    this.setBusA12(addr);
     if (this.ppuDataReadThisDot) {
-      this.readBuffer = this.ppuRead((this.fetchAleAddr(phase) & 0x3F00) | this.octalLatch);
+      this.readBuffer = this.ppuRead((addr & 0x3F00) | this.octalLatch);
       this.ppuDataReadServiced = true;
       return;
     }
-    this.octalLatch = this.fetchAleAddr(phase) & 0xFF;
+    this.octalLatch = addr & 0xFF;
   }
 
   readDot(phase) {
     const addr = (this.fetchAleAddr(phase) & 0x3F00) | this.octalLatch;
+    this.setBusA12(addr);
     const data = this.ppuRead(addr);
     // Address/data share pins, so the latch tracks the data byte until the next ALE.
     this.octalLatch = data;
@@ -492,6 +547,7 @@ class PPU {
 
   // Sprite-fetch counterpart to aleDot/readDot (dots 257-320).
   spriteAleDot(addr) {
+    this.setBusA12(addr);
     if (this.ppuDataReadThisDot) {
       this.readBuffer = this.ppuRead((addr & 0x3F00) | this.octalLatch);
       this.ppuDataReadServiced = true;
@@ -502,6 +558,7 @@ class PPU {
 
   spriteReadDot(addr) {
     const a = (addr & 0x3F00) | this.octalLatch;
+    this.setBusA12(a);
     const data = this.ppuRead(a);
     this.octalLatch = data;
     if (this.ppuDataReadThisDot) {
@@ -653,8 +710,13 @@ class PPU {
       }
 
       case 0x2007: { // PPUDATA
+        // A second read one CPU cycle after another finds the read state machine still busy and
+        // is ignored; the CPU sees the bus's last value.
+        if (this.ppuDataReadBusyDots > 0) return this.ppuDataBus & 0xFF;
+        this.ppuDataReadBusyDots = 4;
+        this.dotEvents = true;
         this.flushPendingV();
-        this.clockA12(this.v);
+        if (!this.fetchesOwnBus()) this.setBusA12(this.v);
         let data = this.readBuffer;
         // For palette addresses the buffer still loads the underlying nametable byte ($1000 lower).
         const delayedBuffer = (this.ppumask & 0x18) !== 0 && (this.scanline <= 239 || this.scanline === 261);
@@ -663,10 +725,12 @@ class PPU {
           this.ppuDataReadDelay = PPUDATA_READ_DELAY_DOTS;
           this.dotEvents = true;
         } else {
-          this.readBuffer = (this.v >= 0x3F00) ? this.peekNametable((this.v - 0x1000) & 0x2FFF) : this.ppuRead(this.v);
+          this.readBuffer = ((this.v & 0x3FFF) >= 0x3F00) ? this.peekNametable((this.v - 0x1000) & 0x2FFF) : this.ppuRead(this.v);
         }
 
-        if (this.v >= 0x3F00) {
+        // v carries a 15th bit (fine Y's top bit) that the address bus doesn't, so decode on 14
+        // bits: $3FFF steps to $0000, not into the palette.
+        if ((this.v & 0x3FFF) >= 0x3F00) {
           // Palette reads are unbuffered with open-bus upper 2 bits; greyscale masks the read path only.
           let pal = this.ppuRead(this.v) & 0x3F;
           if ((this.ppumask & 0x01) !== 0) pal &= 0x30;
@@ -679,7 +743,7 @@ class PPU {
         } else {
           this.incrementVramAddressAfterCpuAccess();
         }
-        this.clockA12(this.v); // the increment itself can pulse A12
+        if (!this.fetchesOwnBus()) this.setBusA12(this.v); // the increment itself can pulse A12
         this.ppuDataBus = data & 0xFF;
         this.ppuDataBusDecayAt = this.dotClock + PPU_BUS_DECAY_TICKS;
         return data & 0xFF;
@@ -749,17 +813,17 @@ class PPU {
             this.dotEvents = true;
           } else {
             this.v = this.t;
-            this.clockA12(this.v);
+            this.setBusA12(this.v);
           }
           this.addressLatch = false;
         }
         break;
       case 0x2007: // PPUDATA
         this.flushPendingV();
-        this.clockA12(this.v);
+        if (!this.fetchesOwnBus()) this.setBusA12(this.v);
         this.ppuWrite(this.v, val);
         this.incrementVramAddressAfterCpuAccess();
-        this.clockA12(this.v); // the increment itself can pulse A12
+        if (!this.fetchesOwnBus()) this.setBusA12(this.v); // the increment itself can pulse A12
         break;
     }
   }
@@ -812,7 +876,7 @@ class PPU {
     if (this.pendingVDelay > 0) {
       this.pendingVDelay = 0;
       this.v = this.pendingVValue;
-      this.clockA12(this.v);
+      if (!this.fetchesOwnBus()) this.setBusA12(this.v);
     }
   }
 
@@ -826,12 +890,16 @@ class PPU {
       this.oamCorruptionSeed = this.currentSecondaryOamAddr();
       this.oamCorruptionPending = true;
     }
+    // With the fetches stopped the address bus falls back to v, whose bit 12 is fine Y bit 0.
+    if (wasRendering && !nowRendering) this.setBusA12(this.v);
   }
 
   // One PPU dot.
   step() {
     const cycle = ++this.cycle;
     this.dotClock++;
+
+    if (this.a12Watch) this.reportA12ToCartridge();
 
     // A delayed $2007 read lands on this dot when its countdown runs out (see runDotEvents).
     let dataRead = false;
@@ -853,16 +921,22 @@ class PPU {
           this.nmiVblLevel = false;
           this.updateNmiLine();
         }
-      } else if (cycle === 1 && scanline === 241) {
-        // VBlank starts at scanline 241, cycle 1
-        this.vblankStarted = true; // marks the frame boundary even when suppressed
-        if (!this.suppressVblSet) {
-          this.ppustatus |= 0x80;
-          this.nmiVblLevel = true;
-          this.pendingVblNmiEdge = true;
-          this.dotEvents = true;
+      } else if (cycle === 1) {
+        if (scanline === 241) {
+          // VBlank starts at scanline 241, cycle 1
+          this.vblankStarted = true; // marks the frame boundary even when suppressed
+          if (!this.suppressVblSet) {
+            this.ppustatus |= 0x80;
+            this.nmiVblLevel = true;
+            this.pendingVblNmiEdge = true;
+            this.pendingVblNmiDelay = VBL_NMI_EDGE_DELAY_DOTS;
+            this.dotEvents = true;
+          }
+          this.suppressVblSet = false;
+        } else if (scanline === 240 && (this.ppumask & 0x18) !== 0) {
+          // The post-render line fetches nothing, so the address bus goes back to carrying v.
+          this.setBusA12(this.v);
         }
-        this.suppressVblSet = false;
       }
       return;
     }
@@ -921,21 +995,12 @@ class PPU {
       } else if (cycle <= 320) {
         if (cycle === 257) {
           this.v = (this.v & ~0x041F) | (this.t & 0x041F); // horizontal t->v copy
-          // MMC3 A12 approximation: the pattern-table half changes at the sprite fetches (dot 257,
-          // PPUCTRL bit 3) and the BG prefetch (dot 321, bit 4); only a rising edge clocks.
-          const newRenderA12 = ((this.ppuctrl & 0x08) !== 0);
-          if (newRenderA12 && !this.renderA12 && this.bus !== null) this.bus.clockMapperIRQ();
-          this.renderA12 = newRenderA12;
         } else if (scanline === 261 && cycle >= 280 && cycle <= 304) {
           this.v = (this.v & ~0x7BE0) | (this.t & 0x7BE0); // vertical copy on pre-render 280-304
         }
         // OAMADDR is held at 0 throughout the sprite-fetch window (257-320).
         this.oamaddr = 0;
         if (((cycle - 257) & 7) === 7) this.fetchSpriteSlot((cycle - 257) >> 3);
-      } else if (cycle === 321) {
-        const newRenderA12 = ((this.ppuctrl & 0x10) !== 0);
-        if (newRenderA12 && !this.renderA12 && this.bus !== null) this.bus.clockMapperIRQ();
-        this.renderA12 = newRenderA12;
       } else if (cycle === 339) {
         // Dot 339 releases the sprite units back to counting.
         this.sprFlushLazy();
@@ -943,9 +1008,16 @@ class PPU {
       }
     }
 
-    if (cycle >= 340) {
-      // Odd-frame dot skip: with rendering on, every other pre-render line ends at dot 339.
-      if (cycle >= 341 || (scanline === 261 && this.oddFrame && renderingEnabled)) {
+    if (cycle >= 339) {
+      if (cycle === 339) {
+        // Odd-frame dot skip: with rendering on, every other pre-render line ends at dot 339. The
+        // decision is made here, and the skip logic sees a $2001 write 2 dots before the rest of
+        // the rendering pipeline does.
+        if (scanline === 261) {
+          const m = (this.pendingMaskDelay > 0 && this.pendingMaskDelay <= 2) ? this.pendingMaskValue : this.ppumask;
+          this.skipDotLatched = this.oddFrame && (m & 0x18) !== 0;
+        }
+      } else if (cycle >= 341 || (scanline === 261 && this.skipDotLatched)) {
         this.cycle = 0;
         if (scanline === 261) {
           this.scanline = 0;
@@ -953,6 +1025,11 @@ class PPU {
         } else {
           this.scanline = scanline + 1;
         }
+        // Idle dot 0 after a rendered line: the address bus already shows the pattern address of
+        // the line's first background fetch. With the background at $1000 this one-dot A12 pulse
+        // keeps the low stretch around it too short for the MMC3's filter, which is why that
+        // layout still clocks only once a scanline.
+        if (renderingEnabled && this.scanline <= 239) this.setBusA12(this.fetchAleAddr(2));
       }
     } else if (cycle === 1 && scanline === 261) {
       // VBlank, sprite-0-hit and overflow all clear here, not at VBlank start.
@@ -966,12 +1043,16 @@ class PPU {
     if (this.warmupDotsRemaining > 0) this.warmupDotsRemaining--;
 
     if (this.pendingMaskDelay > 0 && --this.pendingMaskDelay === 0) this.applyPpuMask(this.pendingMaskValue);
-    if (this.pendingVDelay > 0 && --this.pendingVDelay === 0) { this.v = this.pendingVValue; this.clockA12(this.v); }
+    if (this.pendingVDelay > 0 && --this.pendingVDelay === 0) {
+      this.v = this.pendingVValue;
+      if (!this.fetchesOwnBus()) this.setBusA12(this.v);
+    }
 
+    if (this.ppuDataReadBusyDots > 0) this.ppuDataReadBusyDots--;
     this.ppuDataReadThisDot = this.ppuDataReadDelay > 0 && --this.ppuDataReadDelay === 0;
     this.ppuDataReadServiced = false;
 
-    if (this.pendingVblNmiEdge) {
+    if (this.pendingVblNmiDelay > 0 && --this.pendingVblNmiDelay === 0) {
       this.pendingVblNmiEdge = false;
       this.updateNmiLine();
     }
@@ -979,14 +1060,15 @@ class PPU {
     // Stay armed while anything is still counting; a $2007 read landing on this dot needs the
     // next dot to clear its flags again.
     this.dotEvents = this.warmupDotsRemaining > 0 || this.pendingMaskDelay > 0 || this.pendingVDelay > 0
-      || this.ppuDataReadDelay > 0 || this.ppuDataReadThisDot;
+      || this.ppuDataReadDelay > 0 || this.ppuDataReadThisDot || this.ppuDataReadBusyDots > 0
+      || this.pendingVblNmiDelay > 0;
   }
 
   // The three dots of one CPU cycle. Deep in VBlank with nothing pending a dot only advances the
   // counters, so all three are taken in one go.
   step3() {
     const scanline = this.scanline, cycle = this.cycle;
-    if (scanline >= 240 && scanline <= 260 && cycle >= 1 && cycle <= 337 && !this.dotEvents) {
+    if (scanline >= 240 && scanline <= 260 && cycle >= 1 && cycle <= 337 && !this.dotEvents && !this.a12Watch) {
       this.cycle = cycle + 3;
       this.dotClock += 3;
       return;
@@ -1001,7 +1083,7 @@ class PPU {
   finishPpuDataRead() {
     if (!this.ppuDataReadServiced) {
       const a = this.ppuDataReadAddr;
-      this.readBuffer = (a >= 0x3F00) ? this.peekNametable((a - 0x1000) & 0x2FFF) : this.ppuRead(a);
+      this.readBuffer = ((a & 0x3FFF) >= 0x3F00) ? this.peekNametable((a - 0x1000) & 0x2FFF) : this.ppuRead(a);
     }
     if (this.ppuDataIncPending) {
       this.ppuDataIncPending = false;
@@ -1150,8 +1232,14 @@ class PPU {
       this.secondaryOam[(this.evalSecCount - 1) * 4 + (4 - this.evalCopyRemaining)] = val;
       this.advanceEvalAddrWrap(1);
       this.evalCopyRemaining--;
+    } else if (this.evalSecWriteFrozen) {
+      // All 64 objects have been looked at: the remaining steps only read Y bytes and step n,
+      // finding nothing more (otherwise a line with fewer than 8 sprites would count its first
+      // ones twice and raise overflow).
+      this.evalAddr = (this.evalAddr + 4) & 0xFF & 0xFC;
+      this.evalAddrTotalAdvance += 4;
     } else if (this.evalSecCount < 8) {
-      if (!this.evalSecWriteFrozen) this.secondaryOam[this.evalSecCount * 4] = val; // speculative Y copy
+      this.secondaryOam[this.evalSecCount * 4] = val; // speculative Y copy
       // OAM Y is the top row minus 1 (Y=0 first displays on scanline 1).
       const diff = this.evalTargetScanline - (val + 1);
       const inRange = diff >= 0 && diff < spriteHeight;
@@ -1343,6 +1431,7 @@ function reverseByte(b) {
   return r;
 }
 
+PPU.POWER_ON_STATUS = POWER_ON_STATUS;
 PPU.VIEW_WIDTH = VIEW_WIDTH;
 PPU.VIEW_HEIGHT = VIEW_HEIGHT;
 NES.PPU = PPU;

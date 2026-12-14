@@ -450,7 +450,8 @@ updateHint();
 global.NESPlayer = {
   // romBytes: Uint8Array of a .nes file. Throws an Error with a readable message if it can't be run.
   start(romBytes) {
-    nes.loadRom(romBytes);
+    // Free play boots like a real console, with the power-on state hardware leaves to chance.
+    nes.loadRom(romBytes, true);
     applyMute();
     for (const button of [pauseButton, resetButton, muteButton, controlsButton, fullscreenButton]) {
       if (button !== fullscreenButton || screenWrap.requestFullscreen || screenWrap.webkitRequestFullscreen) {

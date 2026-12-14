@@ -1,5 +1,6 @@
 // Cartridge + mappers - JavaScript port of Cartridge.java, Mapper.java, MapperDiscrete.java,
-// MapperMMC1.java, MapperMMC2.java, MapperMMC3.java and MapperMMC5.java from the Java NES emulator.
+// MapperHomebrew.java, MapperMMC1.java, MapperMMC2.java, MapperMMC3.java and MapperMMC5.java
+// from the Java NES emulator.
 (function (global) {
 "use strict";
 const NES = global.NES || (global.NES = {});
@@ -152,8 +153,10 @@ class Mapper {
   ntPeek(addr, ciram) { return ciram[this.ntIndex(addr)]; }
   ntWrite(addr, data, ciram) { ciram[this.ntIndex(addr)] = data; }
 
-  // PPU A12 rising edge (MMC3-style scanline counters).
-  ppuA12Rise() {}
+  // PPU address line A12 changed level (MMC3-style scanline counters). A board that overrides
+  // this must also return true from usesPpuA12(), or the PPU will not track the line for it.
+  ppuA12(high) {}
+  usesPpuA12() { return false; }
 
   // Expansion audio, on the same scale as the APU mixer's 0..~1 output
   audioOutput() { return 0.0; }
@@ -190,12 +193,22 @@ class Mapper {
 // NES 2.0 submapper 1 = no bus conflicts, 2 = conflicts; submapper 0 defaults to the licensed board.
 // ---------------------------------------------------------------------------------------------
 
-// Mapper 0: NROM-128/NROM-256
+// Mapper 0: NROM-128/NROM-256, and the homebrew NROM-368: 46KB of PRG visible at $4800-$FFFF,
+// stored as three 16KB units laid over $4000-$FFFF (the console's own registers hide the first 2KB).
 class MapperNROM extends Mapper {
-  name() { return this.prgRom.length > 16384 ? "NROM-256" : "NROM-128"; }
+  nrom368() { return this.prgRom.length === 49152; }
+  name() { return this.nrom368() ? "NROM-368" : this.prgRom.length > 16384 ? "NROM-256" : "NROM-128"; }
+  cpuRead(addr) {
+    if (this.nrom368()) return addr >= 0x4800 ? this.prgRom[addr - 0x4000] : -1;
+    return super.cpuRead(addr);
+  }
   reset() {
-    this.setPrg16k(0, 0);
-    this.setPrg16k(1, 1); // wraps to bank 0 on NROM-128, mirroring $8000 at $C000
+    if (this.nrom368()) {
+      for (let i = 0; i < 4; i++) this.prgOffset[i] = 0x4000 + i * 8192;
+    } else {
+      this.setPrg16k(0, 0);
+      this.setPrg16k(1, 1); // wraps to bank 0 on NROM-128, mirroring $8000 at $C000
+    }
     this.setChr8k(0);
     this.setMirroring(this.cart.headerMirroring());
   }
@@ -353,6 +366,137 @@ class MapperGxROM extends Mapper {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Boards outside Nintendo's own catalogue (used by homebrew and test ROMs).
+// ---------------------------------------------------------------------------------------------
+
+// Mapper 11: Color Dreams. One latch over $8000-$FFFF: bits 0-1 pick a 32KB PRG bank, bits 4-7
+// an 8KB CHR bank, with bus conflicts.
+class MapperColorDreams extends Mapper {
+  constructor() { super(); this.latch = 0; }
+  stateFields() { return ["latch"]; }
+  name() { return "Color Dreams (mapper 11)"; }
+  reset() {
+    this.latch = 0;
+    this.setPrg32k(0);
+    this.setChr8k(0);
+    this.setMirroring(this.cart.headerMirroring());
+  }
+  writeRegister(addr, data) {
+    if (this.submapper !== 1) data = this.busConflict(addr, data);
+    this.latch = data;
+    this.setPrg32k(data & 0x03);
+    this.setChr8k((data >> 4) & 0x0F);
+  }
+}
+
+// Mapper 22: Konami VRC2a. Two switchable 8KB PRG banks at $8000/$A000 (the last two banks are
+// fixed above them), eight 1KB CHR banks each written as a low and a high nibble, and a mirroring
+// bit. On this board the register address lines are swapped (CPU A1 drives the chip's A0 and vice
+// versa) and the chip's lowest CHR bank output is unconnected, so every CHR bank number is used
+// shifted right by one.
+class MapperVRC2a extends Mapper {
+  constructor() { super(); this.prg0 = 0; this.prg1 = 0; this.mirror = 0; this.chr = [0, 0, 0, 0, 0, 0, 0, 0]; }
+  stateFields() { return ["prg0", "prg1", "mirror"]; }
+  name() { return "VRC2a (mapper 22)"; }
+  reset() {
+    this.prg0 = this.prg1 = this.mirror = 0;
+    this.chr.fill(0);
+    this.apply();
+  }
+  apply() {
+    this.setPrg8k(0, this.prg0);
+    this.setPrg8k(1, this.prg1);
+    this.setPrg8k(2, -2);
+    this.setPrg8k(3, -1);
+    for (let i = 0; i < 8; i++) this.setChr1k(i, this.chr[i] >> 1);
+    this.setMirroring((this.mirror & 1) !== 0 ? HORIZONTAL : VERTICAL);
+  }
+  writeRegister(addr, data) {
+    const sub = ((addr & 2) >> 1) | ((addr & 1) << 1); // A0/A1 swapped
+    const chr = this.chr;
+    switch (addr & 0xF000) {
+      case 0x8000: this.prg0 = data & 0x1F; break;
+      case 0x9000: this.mirror = data & 0x01; break; // VRC2 only latches bit 0
+      case 0xA000: this.prg1 = data & 0x1F; break;
+      case 0xB000: case 0xC000: case 0xD000: case 0xE000: {
+        const idx = ((addr >> 12) - 0xB) * 2 + (sub >> 1);
+        if ((sub & 1) === 0) chr[idx] = (chr[idx] & 0xF0) | (data & 0x0F);
+        else chr[idx] = (chr[idx] & 0x0F) | ((data & 0x0F) << 4);
+        break;
+      }
+      default: break;
+    }
+    this.apply();
+  }
+  saveState() { const s = super.saveState(); s.chr = this.chr.slice(); return s; }
+  loadState(s) { super.loadState(s); for (let i = 0; i < 8; i++) this.chr[i] = s.chr[i]; }
+}
+
+// Mapper 28: Action 53 (homebrew multicart board). A register-select latch at $5000-$5FFF chooses
+// which of four registers a write to $8000-$FFFF reaches: $00 CHR RAM bank, $01 inner PRG bank,
+// $80 mode (mirroring, PRG layout, outer bank size) and $81 outer PRG bank. 32KB of CHR RAM.
+class MapperAction53 extends Mapper {
+  constructor() { super(); this.select = 0; this.chrBank = 0; this.inner = 0; this.mode = 0; this.outer = 0; }
+  stateFields() { return ["select", "chrBank", "inner", "mode", "outer"]; }
+  name() { return "Action 53 (mapper 28)"; }
+  reset() {
+    // Only the outer bank is guaranteed at power-on (all ones, so the last 16KB sits at $C000)
+    this.select = 0; this.chrBank = 0; this.inner = 0x0F; this.mode = 0x0C; this.outer = 0x3F;
+    this.apply();
+  }
+  apply() {
+    const mode = this.mode, inner = this.inner;
+    this.setChr8k(this.chrBank & 0x03);
+    const size = (mode >> 4) & 0x03;
+    const mask = (2 << size) - 1; // inner bank bits that replace outer bank bits, in 16KB units
+    const out16 = this.outer << 1;
+    let lo, hi;
+    switch ((mode >> 2) & 0x03) {
+      case 2: // $8000 fixed to the outer bank's first 16KB, $C000 switchable
+        lo = out16;
+        hi = (out16 & ~mask) | (inner & mask);
+        break;
+      case 3: // $8000 switchable, $C000 fixed to the outer bank's last 16KB
+        lo = (out16 & ~mask) | (inner & mask);
+        hi = out16 | 1;
+        break;
+      default: // 32KB banks
+        lo = (out16 & ~mask) | ((inner << 1) & mask);
+        hi = lo | 1;
+        break;
+    }
+    this.setPrg16k(0, lo);
+    this.setPrg16k(1, hi);
+    switch (mode & 0x03) {
+      case 0: this.setMirroring(SINGLE_SCREEN_LOW); break;
+      case 1: this.setMirroring(SINGLE_SCREEN_HIGH); break;
+      case 2: this.setMirroring(VERTICAL); break;
+      default: this.setMirroring(HORIZONTAL); break;
+    }
+  }
+  cpuWrite(addr, data) {
+    if (addr >= 0x5000 && addr <= 0x5FFF) { this.select = data & 0x81; return; }
+    super.cpuWrite(addr, data);
+  }
+  writeRegister(addr, data) {
+    switch (this.select) {
+      case 0x00:
+        this.chrBank = data & 0x03;
+        // one-screen select rides on bit 4
+        if ((this.mode & 0x02) === 0) this.mode = (this.mode & ~0x01) | ((data >> 4) & 0x01);
+        break;
+      case 0x01:
+        this.inner = data & 0x0F;
+        if ((this.mode & 0x02) === 0) this.mode = (this.mode & ~0x01) | ((data >> 4) & 0x01);
+        break;
+      case 0x80: this.mode = data & 0x3F; break;
+      default: this.outer = data & 0x3F; break;
+    }
+    this.apply();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Mapper 1: Nintendo MMC1 (SxROM family) and mapper 155 (MMC1A, whose PRG RAM can't be disabled
 // by the PRG register): a serial chip where five $8000-$FFFF writes shift in one bit each (the
 // fifth latching into the register picked by address bits 14-13), bit 7 resets the shifter and
@@ -366,10 +510,10 @@ class MapperMMC1 extends Mapper {
     this.mmc1a = mmc1a;
     this.shift = 0; this.shiftCount = 0;
     this.control = 0x0C; this.chr0 = 0; this.chr1 = 0; this.prg = 0;
-    this.ppuA12 = false; // level of PPU A12 at the last CHR/nametable fetch
+    this.chrA12 = false; // level of PPU A12 at the last CHR/nametable fetch
     this.lastWriteCycle = -10;
   }
-  stateFields() { return ["shift", "shiftCount", "control", "chr0", "chr1", "prg", "ppuA12", "lastWriteCycle"]; }
+  stateFields() { return ["shift", "shiftCount", "control", "chr0", "chr1", "prg", "chrA12", "lastWriteCycle"]; }
 
   name() {
     if (this.mmc1a) return "MMC1A (mapper 155)";
@@ -384,7 +528,7 @@ class MapperMMC1 extends Mapper {
   reset() {
     this.shift = 0; this.shiftCount = 0;
     this.control = 0x0C; this.chr0 = 0; this.chr1 = 0; this.prg = 0;
-    this.ppuA12 = false;
+    this.chrA12 = false;
     this.lastWriteCycle = -10;
     this.apply();
   }
@@ -417,13 +561,13 @@ class MapperMMC1 extends Mapper {
 
   chr4kMode() { return (this.control & 0x10) !== 0; }
   // The register whose upper bits reach the PRG/RAM address lines right now
-  extraBitsReg() { return this.chr4kMode() && this.ppuA12 ? this.chr1 : this.chr0; }
+  extraBitsReg() { return this.chr4kMode() && this.chrA12 ? this.chr1 : this.chr0; }
 
   // Every PPU-side read tells the chip where A12 sits; when that flips the selected CHR
   // register, the PRG RAM enable / PRG A18 / RAM bank outputs follow immediately.
   noteA12(a12) {
-    if (a12 === this.ppuA12) return;
-    this.ppuA12 = a12;
+    if (a12 === this.chrA12) return;
+    this.chrA12 = a12;
     if (this.chr4kMode() && ((this.chr0 ^ this.chr1) & 0x1C) !== 0) this.apply();
   }
   chrRead(addr) { this.noteA12((addr & 0x1000) !== 0); return this.chrLookup(addr); }
@@ -610,6 +754,8 @@ class MapperMMC2 extends Mapper {
 // (HKROM), submapper 4 = MMC3A, mapper 118 = TxSROM (CHR bank bit 7 drives CIRAM A10), mapper
 // 119 = TQROM (CHR bank bit 6 selects 8KB CHR RAM), mapper 206 = Namco 108 on DxROM.
 // ---------------------------------------------------------------------------------------------
+const MMC3_A12_LOW_M2_CYCLES = 3;
+
 class MapperMMC3 extends Mapper {
   constructor(id) {
     super();
@@ -630,9 +776,15 @@ class MapperMMC3 extends Mapper {
     // TQROM: which 1KB CHR slots currently point at the on-board CHR RAM
     this.chrSlotRam = [false, false, false, false, false, false, false, false];
     this.tqChrRam = new Uint8Array(0);
+
+    // The counter clocks on a PPU A12 rise only after A12 has been low across this many
+    // consecutive M2 (CPU cycle) edges; shorter low stretches are filtered out.
+    this.a12High = false;
+    this.a12LowM2 = MMC3_A12_LOW_M2_CYCLES;
   }
   stateFields() {
-    return ["bankSelect", "mirrorReg", "ramProtect", "ramProtectNeverWritten", "irqLatch", "irqCounter", "irqReloadFlag", "irqEnabled"];
+    return ["bankSelect", "mirrorReg", "ramProtect", "ramProtectNeverWritten", "irqLatch", "irqCounter", "irqReloadFlag", "irqEnabled",
+      "a12High", "a12LowM2"];
   }
 
   init(cart) {
@@ -662,6 +814,7 @@ class MapperMMC3 extends Mapper {
     this.mirrorReg = 0;
     this.ramProtect = 0;
     this.irqLatch = 0; this.irqCounter = 0; this.irqReloadFlag = false; this.irqEnabled = false;
+    this.a12High = false; this.a12LowM2 = MMC3_A12_LOW_M2_CYCLES;
     this.ramProtectNeverWritten = true;
     if (this.tqChrRam.length > 0) this.tqChrRam.fill(0);
     this.prgRamEnabled = true;
@@ -787,7 +940,19 @@ class MapperMMC3 extends Mapper {
   }
 
   // ---- scanline counter ----
-  ppuA12Rise() {
+  cpuClock() {
+    if (!this.a12High && this.a12LowM2 < MMC3_A12_LOW_M2_CYCLES) this.a12LowM2++;
+  }
+
+  usesPpuA12() { return true; }
+  ppuA12(high) {
+    if (high === this.a12High) return;
+    this.a12High = high;
+    if (!high) { this.a12LowM2 = 0; return; }
+    if (this.a12LowM2 >= MMC3_A12_LOW_M2_CYCLES) this.clockIrqCounter();
+  }
+
+  clockIrqCounter() {
     if (this.id === 206) return;
     const before = this.irqCounter;
     const forcedReload = this.irqReloadFlag;
@@ -1372,14 +1537,15 @@ function nes20Size(lsb, msb, unit) {
 
 function isSupported(id) {
   switch (id) {
-    case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 9: case 10: case 13:
-    case 34: case 66: case 94: case 105: case 118: case 119: case 155: case 180: case 185: case 206:
+    case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 9: case 10: case 11: case 13:
+    case 22: case 28: case 34: case 66: case 94: case 105: case 118: case 119: case 155: case 180: case 185: case 206:
       return true;
     default: return false;
   }
 }
 
 function defaultChrRamSize(mapperID) {
+  if (mapperID === 28) return 32768;     // Action 53
   return mapperID === 13 ? 16384 : 8192; // CPROM carries 16KB; every other RAM board 8KB
 }
 
@@ -1406,7 +1572,10 @@ function createMapper(id) {
     case 5: return new MapperMMC5();
     case 7: return new MapperAxROM();
     case 9: case 10: return new MapperMMC2(id === 10);
+    case 11: return new MapperColorDreams();
     case 13: return new MapperCPROM();
+    case 22: return new MapperVRC2a();
+    case 28: return new MapperAction53();
     case 34: return new MapperBNROM();
     case 66: return new MapperGxROM();
     case 105: return new MapperEvent();
@@ -1458,7 +1627,8 @@ class Cartridge {
     if (!isSupported(this.mapperID)) {
       throw new Error("Unsupported mapper " + this.mapperID + " - supported boards: "
         + "NROM, SxROM/MMC1, UxROM, UN1ROM, CNROM, TxROM/MMC3, HKROM/MMC6, TxSROM, TQROM, DxROM, "
-        + "ExROM/MMC5, AxROM, PxROM/MMC2, FxROM/MMC4, CPROM, BNROM/NINA-001, GxROM, NES-EVENT");
+        + "ExROM/MMC5, AxROM, PxROM/MMC2, FxROM/MMC4, CPROM, BNROM/NINA-001, GxROM, NES-EVENT, "
+        + "Color Dreams, VRC2a, Action 53");
     }
 
     let pos = 16;
